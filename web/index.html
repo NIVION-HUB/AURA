@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>AKIRA Avatar Stage</title>
+  <link rel="stylesheet" href="./style.css" />
+  <script type="importmap">
+    {
+      "imports": {
+        "three": "./vendor/three.module.min.js",
+        "three/addons/loaders/GLTFLoader.js": "./vendor/loaders/GLTFLoader.js",
+        "three/addons/controls/OrbitControls.js": "./vendor/controls/OrbitControls.js",
+        "@pixiv/three-vrm": "./vendor/three-vrm.module.min.js"
+      }
+    }
+  </script>
+</head>
+<body data-state="idle" data-emotion="neutral">
+  <div id="aura"></div>
+  <div id="ring"></div>
+  <canvas id="stage"></canvas>
+  <div id="loading">
+    <div class="spinner"></div>
+    <span>Loading AKIRA...</span>
+  </div>
+  <div id="subtitle" hidden></div>
+  <script src="./qwebchannel.js"></script>
+  <script type="module" src="./avatar.js"></script>
+</body>
+</html>
