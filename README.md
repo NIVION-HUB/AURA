@@ -124,7 +124,7 @@ Double-click **`Start_AURA.bat`**, or run:
 .\.venv\Scripts\python.exe main.py
 ```
 
-`Start_AURA.bat` automatically checks `AURA_PYTHON` (optional env override), `.venv\Scripts\python.exe`, `venv\Scripts\python.exe`, and `python` on `PATH`.
+`Start_AURA.bat` launches directly using `D:\AI\akira\.venv\Scripts\python.exe` — update that line to `.venv\Scripts\python.exe` if you install into a local `.venv`.
 
 ---
 
