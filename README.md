@@ -55,6 +55,7 @@ AURA/
 ├── .env.example                  # Environment variable template
 ├── .gitignore
 ├── requirements.txt              # Python dependencies
+├── Start_AURA.bat                # Portable Windows launcher
 ├── config.py                     # .env loader & runtime settings
 ├── bone_schema.py                # Fixed 22-bone schema, limits, VRMPose & .vrma loader
 ├── audio_devices.py              # Mic/speaker discovery & priority failover manager
@@ -117,11 +118,13 @@ GEMINI_MODEL=gemini-3.5-flash-lite
 
 ### 4. Run
 
+Double-click **`Start_AURA.bat`**, or run:
+
 ```powershell
 .\.venv\Scripts\python.exe main.py
 ```
 
-*(Note: If you use `Start_AKIRAStandalone.bat`, update its Python path to match your local virtual environment.)*
+`Start_AURA.bat` automatically checks `AURA_PYTHON` (optional env override), `.venv\Scripts\python.exe`, `venv\Scripts\python.exe`, and `python` on `PATH`.
 
 ---
 
