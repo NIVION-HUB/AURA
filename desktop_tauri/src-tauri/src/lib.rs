@@ -483,7 +483,17 @@ fn get_init_state(state: State<'_, Arc<AuraRuntime>>) -> InitState {
         .to_string();
     let vrma_path = cfg.talking_vrma_path();
     let parsed = load_vrma_clip(&vrma_path).unwrap_or_else(|_| json!({ "pose": {}, "clip": {} }));
-    let prefs = state.prefs.lock().unwrap().clone();
+    let mut prefs = state.prefs.lock().unwrap().clone();
+    if let Some(obj) = prefs.theme_config.as_object_mut() {
+        if let Some(img_path) = obj.get("customImagePath").and_then(|v| v.as_str()) {
+            let p = PathBuf::from(img_path);
+            let abs = if p.is_absolute() { p } else { cfg.root_dir.join(p) };
+            if abs.is_file() {
+                let url = state.asset_server.url_for_file(&abs);
+                obj.insert("customImageUrl".to_string(), Value::String(url));
+            }
+        }
+    }
     let rig_cal = cfg.load_rig_calibration(&model_name);
     let onnx_active = state.motion.lock().map(|m| m.onnx_active).unwrap_or(false);
     InitState {
@@ -999,6 +1009,67 @@ async fn pick_avatar_file(state: State<'_, Arc<AuraRuntime>>) -> Result<Value, S
 }
 
 #[tauri::command]
+async fn pick_backdrop_file(state: State<'_, Arc<AuraRuntime>>) -> Result<Value, String> {
+    let root = state.config.lock().unwrap().root_dir.clone();
+    let start_dir = if root.join("assets").exists() { root.join("assets") } else { root.clone() };
+    let picked = tokio::task::spawn_blocking(move || {
+        rfd::FileDialog::new()
+            .set_title("Select Stage Backdrop Image (.png, .jpg, .webp)")
+            .set_directory(start_dir)
+            .add_filter("Images", &["png", "jpg", "jpeg", "webp", "gif", "svg"])
+            .pick_file()
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+
+    let Some(src_path) = picked else {
+        return Ok(Value::Null);
+    };
+    let name = src_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("backdrop.png")
+        .to_string();
+    let safe_name: String = name
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') { c } else { '_' })
+        .collect();
+    let dst_dir = root.join("profiles").join("backdrops");
+    let _ = fs::create_dir_all(&dst_dir);
+    let dst_path = dst_dir.join(&safe_name);
+    let target = if fs::copy(&src_path, &dst_path).is_ok() { dst_path } else { src_path };
+    let rel_path = target
+        .strip_prefix(&root)
+        .map(|p| p.to_string_lossy().replace('\\', "/"))
+        .unwrap_or_else(|_| target.to_string_lossy().into_owned());
+    let url = state.asset_server.url_for_file(&target);
+    Ok(json!({ "url": url, "name": name, "path": rel_path }))
+}
+
+#[tauri::command]
+fn save_backdrop_bytes(name: String, bytes: Vec<u8>, state: State<'_, Arc<AuraRuntime>>) -> Result<Value, String> {
+    if bytes.len() > 24 * 1024 * 1024 {
+        return Err("Backdrop image exceeds 24 MB limit".to_string());
+    }
+    let root = state.config.lock().unwrap().root_dir.clone();
+    let safe_name: String = name
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') { c } else { '_' })
+        .collect();
+    let clean = if safe_name.is_empty() { "backdrop.png".to_string() } else { safe_name };
+    let dst_dir = root.join("profiles").join("backdrops");
+    fs::create_dir_all(&dst_dir).map_err(|e| e.to_string())?;
+    let dst_path = dst_dir.join(&clean);
+    fs::write(&dst_path, &bytes).map_err(|e| e.to_string())?;
+    let rel_path = dst_path
+        .strip_prefix(&root)
+        .map(|p| p.to_string_lossy().replace('\\', "/"))
+        .unwrap_or_else(|_| dst_path.to_string_lossy().into_owned());
+    let url = state.asset_server.url_for_file(&dst_path);
+    Ok(json!({ "url": url, "name": name, "path": rel_path }))
+}
+
+#[tauri::command]
 fn parse_vrma_bytes(name: String, bytes: Vec<u8>) -> Result<Value, String> {
     let _ = Cursor::new(&bytes);
     let parsed = parse_vrma_clip_from_bytes(&bytes)?;
@@ -1264,6 +1335,8 @@ pub fn run() {
             save_png_dialog,
             list_assets,
             pick_avatar_file,
+            pick_backdrop_file,
+            save_backdrop_bytes,
             parse_vrma_bytes,
             set_emotion_override,
             load_rig_calibration,

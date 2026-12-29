@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="en">
+<html lang="en" data-theme="catppuccin_mocha" data-theme-mode="dark">
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width,initial-scale=1" />
@@ -25,11 +25,15 @@
         <button id="btn-cam" class="btn active" title="Toggle Free 3D Orbit vs 2D Portrait Lock">Free Orbit</button>
         <button id="btn-compact" class="btn" title="Hide or show the side panel">Compact</button>
         <button id="btn-models" class="btn" title="Switch or drop 2D/3D avatar models">Models</button>
-        <button id="btn-studio" class="btn" title="Pose It, Situation Animations, Hands, Emotions &amp; Rig Studio">Pose It &amp; Studio</button>
-        <button id="btn-audio" class="btn" title="Mic Priority List, Speaker, TTS &amp; .env">Audio &amp; Mics</button>
+        <button id="btn-studio" class="btn" title="Pose It, Situation Animations, Hands, Emotions &amp; Rig Studio">Pose Studio</button>
+        <button id="btn-theme" class="btn" title="Open-Source Themes &amp; Avatar Stage Background">Themes</button>
+        <button id="btn-audio" class="btn" title="Mic Priority List, Speaker, TTS &amp; .env">Audio</button>
       </div>
 
       <div id="canvas-wrap">
+        <div id="stage-backdrop"></div>
+        <div id="stage-photo" hidden></div>
+        <div id="stage-vignette"></div>
         <div id="aura"></div>
         <div id="ring"></div>
         <canvas id="stage"></canvas>
@@ -46,7 +50,7 @@
           <button id="btn-demo" class="btn sm">Demo</button>
           <div id="demo-menu" hidden></div>
           <button id="mic-btn" title="Click or press Space to speak">
-            <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <svg width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
               <rect x="9" y="2" width="6" height="11" rx="3" fill="currentColor"></rect>
               <path d="M5 10a7 7 0 0 0 14 0"></path>
               <line x1="12" y1="17" x2="12" y2="22"></line>
@@ -124,7 +128,7 @@
           </div>
 
           <div class="card">
-            <div class="row"><span class="sec-lbl">GROUP VIEW &amp; 22-BONE X/Y/Z</span><span class="spacer"></span><span id="sel-bone-badge" class="mono" style="color:#7dd3fc;">rightUpperArm</span></div>
+            <div class="row"><span class="sec-lbl">GROUP VIEW &amp; 22-BONE X/Y/Z</span><span class="spacer"></span><span id="sel-bone-badge" class="mono" style="color:var(--accent);">rightUpperArm</span></div>
             <div id="bone-group-tabs" class="chips" style="margin-top:0;"></div>
             <div id="bone-select"></div>
             <div class="row"><span style="width:54px;font-size:11px;color:#f87171;">X Pitch</span><input id="sl-bx" type="range" step="0.5" min="-95" max="95" value="0" /><span id="val-bx" class="mono" style="width:44px;text-align:right;">0°</span></div>
@@ -276,6 +280,69 @@
         </div>
       </div>
 
+      <!-- Simple Open-Source Appearance & Backdrop Drawer -->
+      <div id="drawer-theme" class="drawer">
+        <div class="drawer-hdr">
+          <div>
+            <h2>Appearance &amp; Stage</h2>
+            <div id="theme-status" class="sub-status">Catppuccin Mocha • Offline</div>
+          </div>
+          <button class="ghost" data-close-drawer>Back to Chat</button>
+        </div>
+        <div class="scroll">
+          <div class="card">
+            <div class="row">
+              <span class="sec-lbl">THEME</span>
+              <span class="spacer"></span>
+              <button id="btn-theme-reset" class="btn sm">Reset</button>
+            </div>
+            <div id="theme-preset-grid" class="theme-grid"></div>
+          </div>
+
+          <div class="card">
+            <span class="sec-lbl">AVATAR STAGE BACKGROUND</span>
+            <div class="seg-bar">
+              <button type="button" class="seg-btn active" data-bg-style="gradient">Theme Gradient</button>
+              <button type="button" class="seg-btn" data-bg-style="solid">Solid</button>
+              <button type="button" class="seg-btn" data-bg-style="image">Custom Image</button>
+            </div>
+
+            <div class="row">
+              <label class="color-pill"><input id="col-stage-tint" type="color" value="#2b2940" /><span>Stage Tint</span></label>
+              <button id="btn-stage-tint-clear" class="btn sm">Use Theme Color</button>
+              <span class="spacer"></span>
+            </div>
+
+            <div id="theme-bg-drop" class="backdrop-drop">Click "Choose Image..." or drop PNG / JPG / WEBP here</div>
+            <div class="row">
+              <button id="btn-bg-pick" class="btn sm primary" style="flex:1;">Choose Image...</button>
+              <select id="sel-bg-blend" style="flex:1;"></select>
+              <button id="btn-bg-clear" class="btn sm">Clear</button>
+            </div>
+            <div class="row"><span style="width:62px;font-size:11px;">Opacity</span><input id="sl-bg-opacity" type="range" min="15" max="100" value="90" /><span id="val-bg-opacity" class="mono" style="width:36px;text-align:right;">90%</span></div>
+            <div class="row"><span style="width:62px;font-size:11px;">Blur</span><input id="sl-bg-blur" type="range" min="0" max="14" value="0" /><span id="val-bg-blur" class="mono" style="width:36px;text-align:right;">0px</span></div>
+          </div>
+
+          <div class="card">
+            <span class="sec-lbl">FINISH &amp; PERFORMANCE</span>
+            <div class="row">
+              <label class="color-pill"><input id="col-accent" type="color" value="#cba6f7" /><span>Accent</span></label>
+              <button id="btn-accent-reset" class="btn sm">Theme Default</button>
+              <span class="spacer"></span>
+            </div>
+            <label class="row" style="font-size:11.5px;"><input type="checkbox" id="chk-sync-lights" checked /> Match 3D model lighting to theme</label>
+            <div class="row">
+              <span style="width:76px;font-size:11.5px;">Graphics</span>
+              <select id="sel-perf-tier" style="flex:1;">
+                <option value="auto">Auto (Any Windows 10+)</option>
+                <option value="quality">Full Quality</option>
+                <option value="eco">Eco (Low RAM / Integrated GPU)</option>
+              </select>
+            </div>
+          </div>
+        </div>
+      </div>
+
       <!-- Audio & Mics Drawer -->
       <div id="drawer-audio" class="drawer">
         <div class="drawer-hdr">
@@ -317,7 +384,7 @@
         </div>
         <div class="scroll">
           <div class="sub-status">Supports VRM 0.x / 1.0, GLB (Mixamo/RPM/MMD), Live2D (.model3.json), and 2D PNG / layered sprites. Drop any file onto the stage or load below.</div>
-          <div id="cap-card" class="card mono" style="font-size:11px;color:#cbd5e1;"></div>
+          <div id="cap-card" class="card mono" style="font-size:11px;color:var(--text-sub);"></div>
           <div class="row">
             <button id="btn-pick-model" class="btn" style="flex:1;">Load Avatar File...</button>
             <button id="btn-pick-vrma" class="btn" style="flex:1;">Load Talking .vrma...</button>

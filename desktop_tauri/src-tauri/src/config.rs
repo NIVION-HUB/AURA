@@ -21,6 +21,8 @@ pub struct StudioPrefs {
     pub situation_animations: HashMap<String, String>,
     #[serde(default)]
     pub saved_custom_poses: HashMap<String, HashMap<String, [f32; 3]>>,
+    #[serde(default)]
+    pub theme_config: serde_json::Value,
 }
 
 fn default_motion_strength() -> f32 { 0.88 }
@@ -41,6 +43,7 @@ impl Default for StudioPrefs {
             blend_duration_sec: 0.42,
             situation_animations: HashMap::new(),
             saved_custom_poses: HashMap::new(),
+            theme_config: serde_json::Value::Null,
         }
     }
 }
@@ -241,6 +244,7 @@ impl AuraConfig {
             blend_duration_sec: 0.42,
             situation_animations: HashMap::new(),
             saved_custom_poses: HashMap::new(),
+            theme_config: serde_json::Value::Null,
         };
         for p in [self.studio_prefs_file(), self.root_dir.join("studio_prefs.json")] {
             if let Ok(raw) = fs::read_to_string(p) {
@@ -255,6 +259,7 @@ impl AuraConfig {
                     prefs.blend_duration_sec = parsed.blend_duration_sec.clamp(0.15, 1.2);
                     prefs.situation_animations = parsed.situation_animations;
                     prefs.saved_custom_poses = parsed.saved_custom_poses;
+                    prefs.theme_config = parsed.theme_config;
                     break;
                 }
             }
@@ -302,5 +307,34 @@ impl AuraConfig {
         if let Ok(txt) = serde_json::to_string_pretty(cal) {
             let _ = fs::write(p, txt);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_studio_prefs_theme_round_trip() {
+        let tmp = std::env::temp_dir().join(format!("aura_cfg_test_{}", std::process::id()));
+        let _ = fs::create_dir_all(tmp.join("profiles"));
+        let cfg = AuraConfig {
+            root_dir: tmp.clone(),
+            env_file: tmp.join(".env"),
+            env_vars: HashMap::new(),
+        };
+        let mut prefs = StudioPrefs::default();
+        prefs.theme_config = serde_json::json!({
+            "presetId": "rose_noir",
+            "blendMode": "soft-light",
+            "blendOpacity": 0.65,
+            "perfMode": "eco"
+        });
+        cfg.save_studio_prefs(&prefs);
+        let loaded = cfg.load_studio_prefs();
+        assert_eq!(loaded.theme_config["presetId"], "rose_noir");
+        assert_eq!(loaded.theme_config["blendMode"], "soft-light");
+        assert_eq!(loaded.theme_config["perfMode"], "eco");
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

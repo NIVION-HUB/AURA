@@ -15,6 +15,13 @@ import {
   evaluateActionPoseDeg,
   getActionHandConfig,
 } from "./core/actions.js";
+import {
+  BLEND_MODES,
+  THEME_PRESETS,
+  applyThemeToDom,
+  createThemeConfig,
+  mergeThemeConfig,
+} from "./core/themes.js";
 
 const LIP_VISEMES = [
   ["aa", "A (aa)"],
@@ -111,10 +118,12 @@ controls.addEventListener("change", () => { lastInteractMs = performance.now(); 
 const keyLight = new THREE.DirectionalLight(0xffffff, 1.3);
 keyLight.position.set(0.55, 1.9, 2.2);
 scene.add(keyLight);
-scene.add(new THREE.AmbientLight(0xdfe9ff, 0.72));
+const ambLight = new THREE.AmbientLight(0xdfe9ff, 0.72);
+scene.add(ambLight);
 const rimLight = new THREE.DirectionalLight(0x8be9fd, 0.40);
 rimLight.position.set(-1.1, 1.6, -1.6);
 scene.add(rimLight);
+const sceneLights = { keyLight, ambLight, rimLight };
 
 let homeTarget = controls.target.clone();
 let homeCamPos = camera.position.clone();
@@ -353,6 +362,7 @@ function openDrawer(id) {
   }
   side.classList.remove("hidden");
   document.getElementById("btn-studio").classList.toggle("active", id === "drawer-studio");
+  document.getElementById("btn-theme").classList.toggle("active", id === "drawer-theme");
   document.getElementById("btn-audio").classList.toggle("active", id === "drawer-audio");
   document.getElementById("btn-models").classList.toggle("active", id === "drawer-models");
   syncBoneOverlayVisibility();
@@ -364,6 +374,10 @@ for (const b of document.querySelectorAll("[data-close-drawer]")) {
 document.getElementById("btn-studio").addEventListener("click", () => {
   const cur = document.getElementById("drawer-studio").classList.contains("active");
   openDrawer(cur ? "drawer-chat" : "drawer-studio");
+});
+document.getElementById("btn-theme").addEventListener("click", () => {
+  const cur = document.getElementById("drawer-theme").classList.contains("active");
+  openDrawer(cur ? "drawer-chat" : "drawer-theme");
 });
 document.getElementById("btn-audio").addEventListener("click", async () => {
   const cur = document.getElementById("drawer-audio").classList.contains("active");
@@ -1173,9 +1187,233 @@ document.getElementById("btn-bind-add").addEventListener("click", () => {
 });
 
 let blendDurationSec = 0.42;
+let themeCfg = createThemeConfig("catppuccin_mocha");
+let _themeSaveTimer = null;
+
+function scheduleThemeSave() {
+  if (_themeSaveTimer) clearTimeout(_themeSaveTimer);
+  _themeSaveTimer = setTimeout(() => {
+    _themeSaveTimer = null;
+    pushStudioTuning();
+  }, 120);
+}
+
+function applyPerfTier() {
+  const eco = themeCfg.perfMode === "eco" || (themeCfg.perfMode === "auto" && isSoftware);
+  if (eco) {
+    targetFps = 24;
+    idleFps = 14;
+    renderer.setPixelRatio(1.0);
+  } else {
+    targetFps = 60;
+    idleFps = 30;
+    renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, maxDpr));
+  }
+}
+
+function syncThemeControls() {
+  const p = THEME_PRESETS[themeCfg.presetId] || THEME_PRESETS.catppuccin_mocha;
+  const statusEl = document.getElementById("theme-status");
+  if (statusEl) {
+    statusEl.textContent = `${p.name} • ${p.mode === "light" ? "Light" : "Dark"}`;
+  }
+  for (const card of document.querySelectorAll("#theme-preset-grid .theme-card")) {
+    card.classList.toggle("active", card.dataset.presetId === themeCfg.presetId);
+  }
+  for (const btn of document.querySelectorAll(".seg-btn[data-bg-style]")) {
+    btn.classList.toggle("active", btn.dataset.bgStyle === (themeCfg.bgStyle || "gradient"));
+  }
+  const setVal = (id, v) => { const el = document.getElementById(id); if (el) el.value = v; };
+  const setTxt = (id, t) => { const el = document.getElementById(id); if (el) el.textContent = t; };
+  const setChk = (id, c) => { const el = document.getElementById(id); if (el) el.checked = Boolean(c); };
+
+  setVal("col-stage-tint", themeCfg.customStageColor || p.stageTop);
+  setVal("col-accent", themeCfg.accentOverride || p.accent);
+  setVal("sel-bg-blend", themeCfg.blendMode || "normal");
+  setVal("sl-bg-opacity", Math.round((themeCfg.imageOpacity ?? 0.90) * 100));
+  setTxt("val-bg-opacity", `${Math.round((themeCfg.imageOpacity ?? 0.90) * 100)}%`);
+  setVal("sl-bg-blur", Math.round(themeCfg.imageBlur ?? 0));
+  setTxt("val-bg-blur", `${Math.round(themeCfg.imageBlur ?? 0)}px`);
+  setChk("chk-sync-lights", themeCfg.syncStageLights !== false);
+  setVal("sel-perf-tier", themeCfg.perfMode || "auto");
+
+  const dropEl = document.getElementById("theme-bg-drop");
+  if (dropEl) {
+    dropEl.textContent = themeCfg.customImageUrl
+      ? `Image: ${themeCfg.customImageName || "Custom"}`
+      : 'Click "Choose Image..." or drop PNG / JPG / WEBP here';
+  }
+}
+
+function applyAndSyncTheme(save = true) {
+  applyPerfTier();
+  applyThemeToDom(themeCfg, sceneLights, isSoftware);
+  syncThemeControls();
+  if (save) scheduleThemeSave();
+}
+
+function setCustomBackdropImage(url, name, path = "") {
+  if (!url) return;
+  const img = new Image();
+  img.onload = () => {
+    themeCfg.customImageUrl = url;
+    themeCfg.customImageName = name || "Backdrop";
+    themeCfg.customImagePath = path || "";
+    themeCfg.bgStyle = "image";
+    applyAndSyncTheme(true);
+  };
+  img.onerror = () => {
+    const dropEl = document.getElementById("theme-bg-drop");
+    if (dropEl) dropEl.textContent = `Could not load image: ${name || url}`;
+  };
+  img.src = url;
+}
+
+async function applyBackdropFileDrop(file) {
+  if (!file) return;
+  if (isTauriEnv()) {
+    try {
+      const bytes = Array.from(new Uint8Array(await file.arrayBuffer()));
+      const res = await bridge.invoke("save_backdrop_bytes", { name: file.name, bytes });
+      if (res?.url) {
+        setCustomBackdropImage(res.url, res.name || file.name, res.path || "");
+        return;
+      }
+    } catch (_err) {
+      // Fallback to object URL below
+    }
+  }
+  setCustomBackdropImage(URL.createObjectURL(file), file.name, "");
+}
+
+function applyThemePreset(presetId) {
+  const next = createThemeConfig(presetId);
+  themeCfg = {
+    ...next,
+    bgStyle: themeCfg.customImageUrl && themeCfg.bgStyle === "image" ? "image" : (themeCfg.bgStyle === "solid" ? "solid" : "gradient"),
+    customImageUrl: themeCfg.customImageUrl || "",
+    customImagePath: themeCfg.customImagePath || "",
+    customImageName: themeCfg.customImageName || "",
+    blendMode: themeCfg.blendMode || "normal",
+    imageOpacity: themeCfg.imageOpacity ?? 0.90,
+    imageBlur: themeCfg.imageBlur ?? 0,
+    syncStageLights: themeCfg.syncStageLights !== false,
+    perfMode: themeCfg.perfMode || "auto",
+  };
+  applyAndSyncTheme(true);
+}
+
+function buildThemeStudioPanel() {
+  const grid = document.getElementById("theme-preset-grid");
+  if (grid) {
+    grid.innerHTML = "";
+    for (const preset of Object.values(THEME_PRESETS)) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "theme-card";
+      btn.dataset.presetId = preset.id;
+      btn.innerHTML = `
+        <span class="palette-dots">
+          <span class="palette-dot" style="background:${preset.bgBase};"></span>
+          <span class="palette-dot" style="background:${preset.bgSurface};"></span>
+          <span class="palette-dot" style="background:${preset.text};"></span>
+          <span class="palette-dot" style="background:${preset.accent};"></span>
+        </span>
+        <span class="theme-name">${preset.name}</span>
+      `;
+      btn.addEventListener("click", () => applyThemePreset(preset.id));
+      grid.appendChild(btn);
+    }
+  }
+
+  for (const btn of document.querySelectorAll(".seg-btn[data-bg-style]")) {
+    btn.addEventListener("click", () => {
+      const st = btn.dataset.bgStyle;
+      if (st === "image" && !themeCfg.customImageUrl) {
+        document.getElementById("btn-bg-pick")?.click();
+        return;
+      }
+      themeCfg.bgStyle = st;
+      applyAndSyncTheme(true);
+    });
+  }
+
+  const blendSel = document.getElementById("sel-bg-blend");
+  if (blendSel) {
+    blendSel.innerHTML = "";
+    for (const bm of BLEND_MODES) {
+      const opt = document.createElement("option");
+      opt.value = bm.id;
+      opt.textContent = bm.label;
+      blendSel.appendChild(opt);
+    }
+  }
+
+  document.getElementById("btn-theme-reset")?.addEventListener("click", () => {
+    themeCfg = createThemeConfig("catppuccin_mocha");
+    applyAndSyncTheme(true);
+  });
+
+  const bind = (id, evName, fn) => document.getElementById(id)?.addEventListener(evName, fn);
+  bind("col-stage-tint", "input", (e) => { themeCfg.customStageColor = e.target.value; applyAndSyncTheme(true); });
+  bind("btn-stage-tint-clear", "click", () => { themeCfg.customStageColor = ""; applyAndSyncTheme(true); });
+  bind("col-accent", "input", (e) => { themeCfg.accentOverride = e.target.value; applyAndSyncTheme(true); });
+  bind("btn-accent-reset", "click", () => { themeCfg.accentOverride = ""; applyAndSyncTheme(true); });
+
+  bind("sel-bg-blend", "change", (e) => { themeCfg.blendMode = e.target.value; applyAndSyncTheme(true); });
+  bind("sl-bg-opacity", "input", (e) => { themeCfg.imageOpacity = Number(e.target.value) / 100; applyAndSyncTheme(true); });
+  bind("sl-bg-blur", "input", (e) => { themeCfg.imageBlur = Number(e.target.value); applyAndSyncTheme(true); });
+  bind("btn-bg-clear", "click", () => {
+    themeCfg.customImageUrl = "";
+    themeCfg.customImagePath = "";
+    themeCfg.customImageName = "";
+    if (themeCfg.bgStyle === "image") themeCfg.bgStyle = "gradient";
+    applyAndSyncTheme(true);
+  });
+
+  bind("btn-bg-pick", "click", async () => {
+    if (isTauriEnv()) {
+      try {
+        const picked = await bridge.invoke("pick_backdrop_file", {});
+        if (picked?.url) {
+          setCustomBackdropImage(picked.url, picked.name, picked.path || "");
+        }
+        return;
+      } catch (_err) {
+        // Fallback to browser file input if backend command is unavailable
+      }
+    }
+    const inp = document.createElement("input");
+    inp.type = "file";
+    inp.accept = "image/*";
+    inp.onchange = () => {
+      const f = inp.files?.[0];
+      if (!f) return;
+      setCustomBackdropImage(URL.createObjectURL(f), f.name, "");
+    };
+    inp.click();
+  });
+
+  const dropEl = document.getElementById("theme-bg-drop");
+  if (dropEl) {
+    dropEl.addEventListener("click", () => document.getElementById("btn-bg-pick")?.click());
+    dropEl.addEventListener("dragover", (e) => { e.preventDefault(); e.stopPropagation(); dropEl.classList.add("drag"); });
+    dropEl.addEventListener("dragleave", () => dropEl.classList.remove("drag"));
+    dropEl.addEventListener("drop", async (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      dropEl.classList.remove("drag");
+      await applyBackdropFileDrop(e.dataTransfer?.files?.[0]);
+    });
+  }
+
+  bind("chk-sync-lights", "change", (e) => { themeCfg.syncStageLights = e.target.checked; applyAndSyncTheme(true); });
+  bind("sel-perf-tier", "change", (e) => { themeCfg.perfMode = e.target.value; applyAndSyncTheme(true); });
+}
 
 // Global Studio Tuning Persistence
 function pushStudioTuning() {
+  const { customImageUrl: _transientUrl, ...persistedTheme } = themeCfg;
   const prefs = {
     expression_strength: Number(document.getElementById("sl-expr-str").value) / 100,
     lipsync_strength: Number(document.getElementById("sl-lip-str").value) / 100,
@@ -1187,6 +1425,7 @@ function pushStudioTuning() {
     blend_duration_sec: blendDurationSec,
     situation_animations: situationMap,
     saved_custom_poses: savedCustomPoses,
+    theme_config: persistedTheme,
   };
   document.getElementById("val-expr-str").textContent = prefs.expression_strength.toFixed(2);
   document.getElementById("val-lip-str").textContent = prefs.lipsync_strength.toFixed(2);
@@ -1413,6 +1652,10 @@ stagePane.addEventListener("drop", async (e) => {
   const file = e.dataTransfer?.files?.[0];
   if (!file) return;
   const low = file.name.toLowerCase();
+  if (document.getElementById("drawer-theme")?.classList.contains("active") && /\.(png|jpe?g|webp|gif|svg)$/i.test(low)) {
+    await applyBackdropFileDrop(file);
+    return;
+  }
   if (low.endsWith(".vrma")) {
     const res = await bridge.invoke("parse_vrma_bytes", { name: file.name, bytes: Array.from(new Uint8Array(await file.arrayBuffer())) });
     if (res?.pose) {
@@ -1499,6 +1742,8 @@ async function boot() {
   buildSituationsPanel();
   buildEmotionChoreography();
   buildExpressionUI();
+  buildThemeStudioPanel();
+  applyAndSyncTheme(false);
   appendWelcome();
 
   await bridge.connect();
@@ -1527,6 +1772,10 @@ async function boot() {
         renderCtx.situationMap = situationMap;
         savedCustomPoses = sp.saved_custom_poses || {};
         renderCtx.customPoses = savedCustomPoses;
+        if (sp.theme_config && typeof sp.theme_config === "object") {
+          themeCfg = mergeThemeConfig(sp.theme_config);
+          applyAndSyncTheme(false);
+        }
         document.getElementById("sel-max-tex").value = String(maxTexSize);
         document.getElementById("sl-blend-dur").value = Math.round(blendDurationSec * 100);
         document.getElementById("val-blend-dur").textContent = `${blendDurationSec.toFixed(2)}s`;
