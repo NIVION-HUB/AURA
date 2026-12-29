@@ -2,5 +2,14 @@
 __pycache__/
 *.py[cod]
 mic_priority.json
+profiles/mic_priority.json
+profiles/.aura_runtime.json
+studio_prefs.json
+profiles/studio_prefs.json
 logs/
+checkpoints/
+prepared/
 web/node_modules/
+desktop_tauri/src-tauri/target/
+desktop_tauri/src-tauri/gen/
+.pytest_cache/

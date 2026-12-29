@@ -1,0 +1,179 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>AURA — Audio-Visual Response Avatar</title>
+  <link rel="stylesheet" href="./styles/app.css" />
+  <script type="importmap">
+    {
+      "imports": {
+        "three": "./vendor/three.module.min.js",
+        "three/addons/loaders/GLTFLoader.js": "./vendor/loaders/GLTFLoader.js",
+        "three/addons/controls/OrbitControls.js": "./vendor/controls/OrbitControls.js",
+        "@pixiv/three-vrm": "./vendor/three-vrm.module.min.js"
+      }
+    }
+  </script>
+</head>
+<body data-state="idle" data-emotion="neutral">
+  <div id="shell">
+    <section id="stage-pane">
+      <div id="top-bar">
+        <div class="pill"><span id="status-dot" class="dot"></span><span id="status-lbl">Loading AURA...</span></div>
+        <div class="spacer"></div>
+        <button id="btn-cam" class="btn active" title="Toggle Free 3D Orbit vs 2D Portrait Lock">Free Orbit</button>
+        <button id="btn-compact" class="btn" title="Hide or show the side panel">Compact</button>
+        <button id="btn-models" class="btn" title="Switch or drop 2D/3D avatar models">Models</button>
+        <button id="btn-studio" class="btn" title="Fixed 22-bone Poser, Lip Sync & Physics Studio">Studio</button>
+        <button id="btn-audio" class="btn" title="Mic Priority List, Speaker, TTS & .env">Audio &amp; Mics</button>
+      </div>
+
+      <div id="canvas-wrap">
+        <div id="aura"></div>
+        <div id="ring"></div>
+        <canvas id="stage"></canvas>
+        <div id="loading">
+          <div class="spinner"></div>
+          <span id="loading-txt">Loading AKIRA...</span>
+        </div>
+        <div id="subtitle" hidden></div>
+      </div>
+
+      <div id="bottom-dock">
+        <div class="dock-pill">
+          <button id="btn-demo" class="btn sm">Demo</button>
+          <div id="demo-menu" hidden></div>
+          <button id="mic-btn" title="Click or press Space to speak">
+            <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <rect x="9" y="2" width="6" height="11" rx="3" fill="currentColor"></rect>
+              <path d="M5 10a7 7 0 0 0 14 0"></path>
+              <line x1="12" y1="17" x2="12" y2="22"></line>
+              <line x1="8" y1="22" x2="16" y2="22"></line>
+            </svg>
+          </button>
+          <button id="btn-stop" class="btn sm" title="Stop listening or speaking (Esc)">Stop</button>
+        </div>
+        <div id="active-mic-lbl">Active Mic: Detecting...</div>
+      </div>
+    </section>
+
+    <aside id="side-pane">
+      <!-- Chat Drawer -->
+      <div id="drawer-chat" class="drawer active">
+        <div class="drawer-hdr">
+          <div>
+            <h2 id="persona-title">AKIRA</h2>
+            <div id="api-badge" class="sub-status">Checking .env...</div>
+          </div>
+          <button id="btn-clear" class="ghost">Clear</button>
+        </div>
+        <div id="chat-feed" class="scroll"></div>
+        <div id="composer">
+          <input id="chat-input" type="text" placeholder="Message AKIRA..." />
+          <button id="send-btn" title="Send">&#10148;</button>
+        </div>
+      </div>
+
+      <!-- Studio Drawer (Bones + LIP SYNC + Expressions + Jiggle) -->
+      <div id="drawer-studio" class="drawer">
+        <div class="drawer-hdr">
+          <h2>AURA Rig &amp; Expression Studio</h2>
+          <button class="ghost" data-close-drawer>Back to Chat</button>
+        </div>
+        <div class="tab-bar">
+          <button class="tab-btn active" data-studio-tab="bones">Bones (22)</button>
+          <button class="tab-btn" data-studio-tab="expr">Expressions &amp; Lip Sync</button>
+        </div>
+        <div id="studio-bones" class="scroll">
+          <label class="row" style="font-size:12px;"><input type="checkbox" id="chk-manual-pose" /> Lock Manual Pose (22 fixed bones)</label>
+          <div id="bone-select"></div>
+          <div class="card">
+            <div class="row"><span style="width:58px;font-size:11px;">X Pitch</span><input id="sl-bx" type="range" min="-95" max="95" value="0" /><span id="val-bx" class="mono" style="width:38px;text-align:right;">0°</span></div>
+            <div class="row"><span style="width:58px;font-size:11px;">Y Yaw</span><input id="sl-by" type="range" min="-95" max="95" value="0" /><span id="val-by" class="mono" style="width:38px;text-align:right;">0°</span></div>
+            <div class="row"><span style="width:58px;font-size:11px;">Z Roll</span><input id="sl-bz" type="range" min="-145" max="145" value="0" /><span id="val-bz" class="mono" style="width:38px;text-align:right;">0°</span></div>
+            <div class="row">
+              <button id="btn-reset-bone" class="btn" style="flex:1;">Reset Bone</button>
+              <button id="btn-reset-pose" class="btn" style="flex:1;">Reset Pose</button>
+            </div>
+            <div class="row">
+              <button id="btn-import-pose" class="btn" style="flex:1;">Import VRMA / JSON</button>
+              <button id="btn-export-pose" class="btn" style="flex:1;">Export VRMPose</button>
+            </div>
+          </div>
+          <div id="pose-status" class="sub-status">22 fixed humanoid bones • Anatomical clamps ON</div>
+        </div>
+        <div id="studio-expr" class="scroll" style="display:none;">
+          <label class="row" style="font-size:12px;"><input type="checkbox" id="chk-natural" checked /> Natural / Subtle Mode (no forced faces)</label>
+          <div class="card">
+            <div class="row"><span style="font-size:11.5px;">Expression Strength</span><span class="spacer"></span><span id="val-expr-str" class="mono">0.55</span></div>
+            <input id="sl-expr-str" type="range" min="0" max="100" value="55" />
+            <div class="row"><span style="font-size:11.5px;">Lip-Sync Strength</span><span class="spacer"></span><span id="val-lip-str" class="mono">0.62</span></div>
+            <input id="sl-lip-str" type="range" min="0" max="100" value="62" />
+            <div class="row"><span style="font-size:11.5px;">Jiggle / Spring Physics</span><span class="spacer"></span><span id="val-jiggle-str" class="mono">1.25</span></div>
+            <input id="sl-jiggle-str" type="range" min="0" max="200" value="125" />
+          </div>
+          <div class="card">
+            <div class="row"><span class="sec-lbl">LIP SYNC</span><span class="spacer"></span><button id="btn-sweep" class="btn sm">Test A-I-U-E-O</button></div>
+            <div id="lipsync-bars"></div>
+          </div>
+          <label class="row" style="font-size:12px;"><input type="checkbox" id="chk-manual-expr" /> Manual Blendshape Override</label>
+          <div id="expr-sliders" class="card"></div>
+          <button id="btn-reset-expr" class="btn">Reset Blendshapes</button>
+        </div>
+      </div>
+
+      <!-- Audio & Mics Drawer -->
+      <div id="drawer-audio" class="drawer">
+        <div class="drawer-hdr">
+          <h2>Audio &amp; Mic Priority</h2>
+          <button class="ghost" data-close-drawer>Back to Chat</button>
+        </div>
+        <div class="scroll">
+          <div class="sub-status">Auto-picks highest enabled connected mic. Saved headsets reclaim priority when reconnected.</div>
+          <div id="mic-list" style="display:flex;flex-direction:column;gap:6px;"></div>
+          <div class="row">
+            <div class="meter"><div id="mic-meter-fill"></div></div>
+            <button id="btn-test-mic" class="btn sm">Test Mic</button>
+            <button id="btn-refresh-audio" class="btn sm">Refresh</button>
+          </div>
+          <div class="card">
+            <div class="sec-lbl">SPEAKER OUTPUT</div>
+            <select id="speaker-select"></select>
+            <div class="sec-lbl" style="margin-top:4px;">TTS VOICE ENGINE</div>
+            <select id="tts-select">
+              <option value="sapi">Windows SAPI Offline (~0 MB)</option>
+              <option value="edge">Edge-TTS Neural (WordBoundary + fallback)</option>
+            </select>
+            <div class="row" style="margin-top:4px;"><span style="font-size:11.5px;">Speed</span><span class="spacer"></span><span id="val-rate" class="mono">+1</span></div>
+            <input id="sl-rate" type="range" min="-3" max="4" value="1" />
+            <button id="btn-test-voice" class="btn">Test Voice &amp; Lip Sync</button>
+          </div>
+          <div class="row">
+            <span id="env-status" class="sub-status" style="flex:1;"></span>
+            <button id="btn-reload-env" class="btn sm">Reload .env</button>
+          </div>
+        </div>
+      </div>
+
+      <!-- Replaceable Models Drawer -->
+      <div id="drawer-models" class="drawer">
+        <div class="drawer-hdr">
+          <h2>2D / 3D Avatar Models</h2>
+          <button class="ghost" data-close-drawer>Back to Chat</button>
+        </div>
+        <div class="scroll">
+          <div class="sub-status">Supports VRM 0.x / 1.0, GLB (Mixamo/RPM), Live2D (.model3.json), and 2D PNG sprites. Drop any file onto the stage or load below.</div>
+          <div id="cap-card" class="card mono" style="font-size:11px;color:#cbd5e1;"></div>
+          <div class="row">
+            <button id="btn-pick-model" class="btn" style="flex:1;">Load Avatar File...</button>
+            <button id="btn-pick-vrma" class="btn" style="flex:1;">Load Talking .vrma...</button>
+          </div>
+          <div id="model-list" style="display:flex;flex-direction:column;gap:6px;"></div>
+        </div>
+      </div>
+    </aside>
+  </div>
+  <script type="module" src="./app.js"></script>
+</body>
+</html>

@@ -1,0 +1,13 @@
+# AURA Co-Speech Neural Motion Training & ONNX Export (Colab GPU / Local Check)
+torch>=2.3.0
+torchaudio>=2.3.0
+numpy>=1.26.0
+scipy>=1.12.0
+librosa>=0.10.2
+mediapipe>=0.10.14
+opencv-python-headless>=4.10.0
+onnx>=1.16.0
+onnxscript>=0.1.0
+onnxruntime>=1.18.0
+tqdm>=4.66.0
+

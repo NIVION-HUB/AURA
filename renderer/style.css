@@ -1,0 +1,159 @@
+:root {
+  --bg: #0e1117;
+  --aura-color: rgba(108, 124, 255, 0.24);
+  --aura-secondary: rgba(56, 189, 248, 0.14);
+  --ring-color: rgba(129, 140, 248, 0.34);
+  --pulse: 0;
+}
+
+body[data-state="listening"] {
+  --aura-color: rgba(45, 212, 191, 0.30);
+  --aura-secondary: rgba(56, 189, 248, 0.22);
+  --ring-color: rgba(45, 212, 191, 0.56);
+}
+
+body[data-state="thinking"] {
+  --aura-color: rgba(251, 191, 36, 0.24);
+  --aura-secondary: rgba(168, 85, 247, 0.16);
+  --ring-color: rgba(251, 191, 36, 0.45);
+}
+
+body[data-emotion="joy"] {
+  --aura-color: rgba(244, 114, 182, 0.30);
+  --aura-secondary: rgba(251, 191, 36, 0.22);
+  --ring-color: rgba(249, 168, 212, 0.48);
+}
+
+body[data-emotion="fun"] {
+  --aura-color: rgba(52, 211, 153, 0.24);
+  --aura-secondary: rgba(56, 189, 248, 0.18);
+  --ring-color: rgba(110, 231, 183, 0.44);
+}
+
+body[data-emotion="sorrow"] {
+  --aura-color: rgba(96, 165, 250, 0.26);
+  --aura-secondary: rgba(99, 102, 241, 0.18);
+  --ring-color: rgba(147, 197, 253, 0.40);
+}
+
+body[data-emotion="angry"] {
+  --aura-color: rgba(248, 113, 113, 0.28);
+  --aura-secondary: rgba(251, 146, 60, 0.16);
+  --ring-color: rgba(248, 113, 113, 0.50);
+}
+
+body[data-emotion="surprised"] {
+  --aura-color: rgba(56, 189, 248, 0.32);
+  --aura-secondary: rgba(244, 114, 182, 0.20);
+  --ring-color: rgba(125, 211, 252, 0.55);
+}
+
+body[data-emotion="shy"] {
+  --aura-color: rgba(251, 113, 133, 0.28);
+  --aura-secondary: rgba(232, 121, 249, 0.18);
+  --ring-color: rgba(253, 164, 175, 0.48);
+}
+
+* {
+  box-sizing: border-box;
+  margin: 0;
+  padding: 0;
+}
+
+html, body {
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  background: radial-gradient(circle at 50% 42%, #181f2e 0%, #101520 55%, var(--bg) 100%);
+  font-family: "Segoe UI Variable", "Segoe UI", system-ui, sans-serif;
+  color: #e6edf3;
+  user-select: none;
+}
+
+#aura {
+  position: fixed;
+  inset: -10%;
+  pointer-events: none;
+  background:
+    radial-gradient(ellipse 46% 52% at 50% 42%, var(--aura-color), transparent 72%),
+    radial-gradient(ellipse 60% 35% at 50% 82%, var(--aura-secondary), transparent 75%);
+  transition: background 0.55s ease, opacity 0.4s ease;
+  filter: blur(18px);
+}
+
+#ring {
+  position: fixed;
+  left: 50%;
+  top: 44%;
+  width: min(76vw, 430px);
+  height: min(76vw, 430px);
+  transform: translate(-50%, -50%) scale(calc(1 + var(--pulse) * 0.06));
+  border-radius: 50%;
+  border: 1.5px solid var(--ring-color);
+  box-shadow: 0 0 42px var(--aura-color), inset 0 0 36px rgba(255, 255, 255, 0.02);
+  pointer-events: none;
+  transition: border-color 0.45s ease, box-shadow 0.45s ease;
+  opacity: 0.72;
+}
+
+#stage {
+  position: fixed;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  display: block;
+}
+
+#loading {
+  position: fixed;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 12px;
+  font-size: 13px;
+  color: rgba(230, 237, 243, 0.72);
+  letter-spacing: 0.03em;
+  background: rgba(14, 17, 23, 0.78);
+  transition: opacity 0.35s ease;
+  pointer-events: none;
+}
+
+#loading.hidden {
+  opacity: 0;
+}
+
+.spinner {
+  width: 28px;
+  height: 28px;
+  border-radius: 50%;
+  border: 2px solid rgba(148, 163, 184, 0.25);
+  border-top-color: #7dd3fc;
+  animation: spin 0.9s linear infinite;
+}
+
+@keyframes spin {
+  to { transform: rotate(360deg); }
+}
+
+#subtitle {
+  position: fixed;
+  left: 50%;
+  bottom: 18px;
+  transform: translateX(-50%);
+  max-width: min(86%, 460px);
+  padding: 6px 14px;
+  border-radius: 999px;
+  background: rgba(14, 17, 23, 0.62);
+  border: 1px solid rgba(255, 255, 255, 0.10);
+  backdrop-filter: blur(10px);
+  font-size: 12.5px;
+  font-weight: 500;
+  color: #f1f5f9;
+  text-align: center;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  pointer-events: none;
+}
