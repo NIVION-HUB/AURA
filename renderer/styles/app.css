@@ -1,27 +1,27 @@
 :root {
-  --bg-deep: #181825;
-  --bg-base: #1e1e2e;
-  --bg-surface: #262637;
-  --bg-hover: #313244;
-  --border: #3b3d54;
+  --bg-deep: #171717;
+  --bg-base: #212121;
+  --bg-surface: #2a2a2a;
+  --bg-hover: #343434;
+  --border: #383838;
 
-  --text-main: #cdd6f4;
-  --text-sub: #a6adc8;
-  --text-muted: #7f849c;
+  --text-main: #ececec;
+  --text-sub: #b4b4b4;
+  --text-muted: #8a8a8a;
 
-  --accent: #cba6f7;
-  --accent-fg: #11111b;
-  --accent-soft: rgba(203, 166, 247, 0.16);
-  --accent-border: rgba(203, 166, 247, 0.50);
+  --accent: #e5e5e5;
+  --accent-fg: #141414;
+  --accent-soft: rgba(229, 229, 229, 0.14);
+  --accent-border: rgba(229, 229, 229, 0.42);
 
-  --chrome-bg: rgba(24, 24, 37, 0.94);
-  --bubble-ai-bg: #262637;
-  --bubble-user-bg: rgba(203, 166, 247, 0.14);
-  --bubble-user-border: rgba(203, 166, 247, 0.30);
+  --chrome-bg: rgba(23, 23, 23, 0.94);
+  --bubble-ai-bg: #2a2a2a;
+  --bubble-user-bg: rgba(229, 229, 229, 0.12);
+  --bubble-user-border: rgba(229, 229, 229, 0.24);
 
-  --stage-bg: radial-gradient(ellipse 80% 70% at 50% 42%, #2b2940 0%, #1e1e2e 58%, #13131f 100%);
+  --stage-bg: radial-gradient(ellipse 80% 70% at 50% 42%, #292929 0%, #202020 58%, #151515 100%);
   --vignette-edge: rgba(0, 0, 0, 0.36);
-  --aura-color: rgba(203, 166, 247, 0.12);
+  --aura-color: rgba(255, 255, 255, 0.06);
   --pulse: 0;
 }
 

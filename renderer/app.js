@@ -1187,7 +1187,7 @@ document.getElementById("btn-bind-add").addEventListener("click", () => {
 });
 
 let blendDurationSec = 0.42;
-let themeCfg = createThemeConfig("catppuccin_mocha");
+let themeCfg = createThemeConfig("studio_dark");
 let _themeSaveTimer = null;
 
 function scheduleThemeSave() {
@@ -1212,7 +1212,7 @@ function applyPerfTier() {
 }
 
 function syncThemeControls() {
-  const p = THEME_PRESETS[themeCfg.presetId] || THEME_PRESETS.catppuccin_mocha;
+  const p = THEME_PRESETS[themeCfg.presetId] || THEME_PRESETS.studio_dark;
   const statusEl = document.getElementById("theme-status");
   if (statusEl) {
     statusEl.textContent = `${p.name} • ${p.mode === "light" ? "Light" : "Dark"}`;
@@ -1350,7 +1350,7 @@ function buildThemeStudioPanel() {
   }
 
   document.getElementById("btn-theme-reset")?.addEventListener("click", () => {
-    themeCfg = createThemeConfig("catppuccin_mocha");
+    themeCfg = createThemeConfig("studio_dark");
     applyAndSyncTheme(true);
   });
 

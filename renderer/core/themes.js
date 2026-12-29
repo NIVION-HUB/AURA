@@ -11,6 +11,30 @@ export const BLEND_MODES = [
 ];
 
 export const THEME_PRESETS = {
+  studio_dark: {
+    id: "studio_dark",
+    name: "Gemini / ChatGPT Dark",
+    mode: "dark",
+    bgDeep: "#171717",
+    bgBase: "#212121",
+    bgSurface: "#2a2a2a",
+    bgHover: "#343434",
+    border: "#383838",
+    text: "#ececec",
+    textSub: "#b4b4b4",
+    textMuted: "#8a8a8a",
+    accent: "#e5e5e5",
+    accentFg: "#141414",
+    stageTop: "#292929",
+    stageMid: "#202020",
+    stageBottom: "#151515",
+    lightKeyColor: "#ffffff",
+    lightKeyInt: 1.30,
+    lightAmbColor: "#e8e8e8",
+    lightAmbInt: 0.75,
+    lightRimColor: "#dcdcdc",
+    lightRimInt: 0.36,
+  },
   catppuccin_mocha: {
     id: "catppuccin_mocha",
     name: "Catppuccin Mocha",
@@ -155,30 +179,6 @@ export const THEME_PRESETS = {
     lightRimColor: "#a7c080",
     lightRimInt: 0.38,
   },
-  solarized_dark: {
-    id: "solarized_dark",
-    name: "Solarized Teal",
-    mode: "dark",
-    bgDeep: "#002b36",
-    bgBase: "#073642",
-    bgSurface: "#0b414f",
-    bgHover: "#134e5e",
-    border: "#1f5a69",
-    text: "#eee8d5",
-    textSub: "#b9c5c7",
-    textMuted: "#839496",
-    accent: "#2aa198",
-    accentFg: "#00232c",
-    stageTop: "#0e4d5c",
-    stageMid: "#06333e",
-    stageBottom: "#00212a",
-    lightKeyColor: "#fafefc",
-    lightKeyInt: 1.28,
-    lightAmbColor: "#d5e9ea",
-    lightAmbInt: 0.74,
-    lightRimColor: "#2aa198",
-    lightRimInt: 0.40,
-  },
   catppuccin_latte: {
     id: "catppuccin_latte",
     name: "Catppuccin Latte",
@@ -205,8 +205,8 @@ export const THEME_PRESETS = {
   },
 };
 
-export function createThemeConfig(presetId = "catppuccin_mocha") {
-  const p = THEME_PRESETS[presetId] || THEME_PRESETS.catppuccin_mocha;
+export function createThemeConfig(presetId = "studio_dark") {
+  const p = THEME_PRESETS[presetId] || THEME_PRESETS.studio_dark;
   return {
     presetId: p.id,
     bgStyle: "gradient", // gradient | solid | image
@@ -224,7 +224,7 @@ export function createThemeConfig(presetId = "catppuccin_mocha") {
 }
 
 export function mergeThemeConfig(saved) {
-  const base = createThemeConfig(saved?.presetId || "catppuccin_mocha");
+  const base = createThemeConfig(saved?.presetId || "studio_dark");
   if (!saved || typeof saved !== "object") return base;
   return { ...base, ...saved };
 }
@@ -247,7 +247,7 @@ function rgba(hex, a) {
 }
 
 export function buildStageBackground(cfg, preset = null) {
-  const p = preset || THEME_PRESETS[cfg?.presetId] || THEME_PRESETS.catppuccin_mocha;
+  const p = preset || THEME_PRESETS[cfg?.presetId] || THEME_PRESETS.studio_dark;
   if (cfg?.customStageColor) {
     return cfg.bgStyle === "solid"
       ? cfg.customStageColor
@@ -260,7 +260,7 @@ export function buildStageBackground(cfg, preset = null) {
 }
 
 export function applyThemeToDom(cfg, lights = null, isSoftwareGpu = false) {
-  const p = THEME_PRESETS[cfg?.presetId] || THEME_PRESETS.catppuccin_mocha;
+  const p = THEME_PRESETS[cfg?.presetId] || THEME_PRESETS.studio_dark;
   const accent = cfg?.accentOverride || p.accent;
   const isLight = p.mode === "light";
   const eco = cfg?.perfMode === "eco" || (cfg?.perfMode === "auto" && isSoftwareGpu);
