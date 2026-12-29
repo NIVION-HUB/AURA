@@ -1,3 +1,4 @@
+
 @echo off
 cd /d "%~dp0"
 echo Starting AURA (Audio-Visual Response Avatar)...
@@ -21,3 +22,4 @@ if exist "D:\AI\akira\.venv\Scripts\python.exe" (
 
 python main.py %*
 if errorlevel 1 pause
+  

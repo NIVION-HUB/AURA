@@ -165,6 +165,33 @@ pub fn emotion_code(em: &str) -> f32 {
     }
 }
 
+pub fn action_code(act: &str) -> f32 {
+    match act {
+        "idle" => 0.0,
+        "talk_active" => 1.0,
+        "wave" => 2.0,
+        "nod" => 3.0,
+        "shake_head" => 4.0,
+        "think" => 5.0,
+        "celebrate" => 6.0,
+        "shrug" => 7.0,
+        "bow" => 8.0,
+        "lean_in" => 9.0,
+        "tilt_curious" => 10.0,
+        "sigh" => 11.0,
+        "point" => 12.0,
+        "present" => 13.0,
+        "shy_pose" => 14.0,
+        "focused" => 15.0,
+        "surprised_pose" => 16.0,
+        "hands_hips" => 17.0,
+        "arms_crossed" => 18.0,
+        "hands_behind" => 19.0,
+        "peace_pose" => 20.0,
+        _ => 1.0,
+    }
+}
+
 pub fn app_state_code(st: &str) -> f32 {
     match st {
         "listening" => 1.0,
@@ -230,6 +257,7 @@ pub fn pack_motion_binary_b64(
         vals[90 + i] = mf;
     }
     vals[106] = word_onset;
+    vals[107] = action_code(&frame.pose.action);
 
     let mut raw = [0u8; 440];
     for (i, v) in vals.iter().enumerate() {

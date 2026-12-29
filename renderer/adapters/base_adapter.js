@@ -1,4 +1,4 @@
-// Abstract AvatarAdapter contract implemented by VRM, GLB, Live2D, and PNG adapters.
+// Abstract AvatarAdapter contract implemented by VRM, GLB, Live2D, and 2D PNG adapters.
 
 export class BaseAvatarAdapter {
   constructor() {
@@ -12,12 +12,34 @@ export class BaseAvatarAdapter {
       has_arkit52: false,
       has_vrm_presets: false,
       live2d_params: [],
+      textures_resized: 0,
     };
+    this.rigCalibration = null;
   }
 
   async load(_url, _scene, _context) {
     throw new Error("load() not implemented");
   }
+
+  setRigCalibration(cal) {
+    this.rigCalibration = cal || null;
+  }
+
+  setTalkingPoseObj(_pose0, _clip) {}
+
+  getBoneWorldPositions() {
+    return [];
+  }
+
+  getBoneObject(_boneId) {
+    return null;
+  }
+
+  getCustomParams() {
+    return [];
+  }
+
+  setCustomParam(_id, _val) {}
 
   getCapabilities() {
     return this.capabilities;

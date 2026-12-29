@@ -11,8 +11,9 @@ Keep facial expressions subtle and NOT forced or exaggerated: default to 'neutra
 for ordinary conversation, and reserve stronger emotions (0.60-0.80) only for genuinely emotional moments. \
 Return ONLY valid JSON with keys: \
 \"reply\" (string spoken aloud), \"emotion\" (neutral|joy|fun|sorrow|angry|surprised|shy), \
-\"intensity\" (0.25..0.85), \"action\" (idle|talk_active|wave|nod|shake_head|think|celebrate|shrug|bow|lean_in|tilt_curious|sigh|point), \
-\"segments\" ([{\"text\":\"...\",\"emotion\":\"...\",\"action\":\"...\",\"intensity\":0.45}]).";
+\"intensity\" (0.25..0.85), \"action\" (idle|talk_active|wave|nod|shake_head|think|celebrate|shrug|bow|lean_in|tilt_curious|sigh|point|present|shy_pose|focused|surprised_pose|peace_pose), \
+\"segments\" ([{\"text\":\"...\",\"emotion\":\"...\",\"action\":\"...\",\"intensity\":0.45}]). \
+Vary body \"action\" naturally per segment (wave on greetings, present/point when explaining, think when pondering, shy_pose when flattered, surprised_pose when amazed, tilt_curious on questions, talk_active for conversation) instead of staying static.";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HistoryTurn {

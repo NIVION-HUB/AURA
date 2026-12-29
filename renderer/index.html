@@ -25,14 +25,15 @@
         <button id="btn-cam" class="btn active" title="Toggle Free 3D Orbit vs 2D Portrait Lock">Free Orbit</button>
         <button id="btn-compact" class="btn" title="Hide or show the side panel">Compact</button>
         <button id="btn-models" class="btn" title="Switch or drop 2D/3D avatar models">Models</button>
-        <button id="btn-studio" class="btn" title="Fixed 22-bone Poser, Lip Sync & Physics Studio">Studio</button>
-        <button id="btn-audio" class="btn" title="Mic Priority List, Speaker, TTS & .env">Audio &amp; Mics</button>
+        <button id="btn-studio" class="btn" title="Pose It, Situation Animations, Hands, Emotions &amp; Rig Studio">Pose It &amp; Studio</button>
+        <button id="btn-audio" class="btn" title="Mic Priority List, Speaker, TTS &amp; .env">Audio &amp; Mics</button>
       </div>
 
       <div id="canvas-wrap">
         <div id="aura"></div>
         <div id="ring"></div>
         <canvas id="stage"></canvas>
+        <div id="bone-overlay" hidden></div>
         <div id="loading">
           <div class="spinner"></div>
           <span id="loading-txt">Loading AKIRA...</span>
@@ -75,51 +76,203 @@
         </div>
       </div>
 
-      <!-- Studio Drawer (Bones + LIP SYNC + Expressions + Jiggle) -->
+      <!-- Pose It & Situation Animation Studio Drawer -->
       <div id="drawer-studio" class="drawer">
         <div class="drawer-hdr">
-          <h2>AURA Rig &amp; Expression Studio</h2>
+          <h2>Pose It &amp; Motion Studio</h2>
           <button class="ghost" data-close-drawer>Back to Chat</button>
         </div>
         <div class="tab-bar">
-          <button class="tab-btn active" data-studio-tab="bones">Bones (22)</button>
-          <button class="tab-btn" data-studio-tab="expr">Expressions &amp; Lip Sync</button>
+          <button class="tab-btn active" data-studio-tab="bones">Pose It</button>
+          <button class="tab-btn" data-studio-tab="situations">Situations</button>
+          <button class="tab-btn" data-studio-tab="expr">Face &amp; Lip</button>
+          <button class="tab-btn" data-studio-tab="rig">Rig</button>
         </div>
+
+        <!-- Tab 1: Shapeweld-Style Pose It (#group-view + Hands + Presets + Timeline + Exports) -->
         <div id="studio-bones" class="scroll">
-          <label class="row" style="font-size:12px;"><input type="checkbox" id="chk-manual-pose" /> Lock Manual Pose (22 fixed bones)</label>
-          <div id="bone-select"></div>
           <div class="card">
-            <div class="row"><span style="width:58px;font-size:11px;">X Pitch</span><input id="sl-bx" type="range" min="-95" max="95" value="0" /><span id="val-bx" class="mono" style="width:38px;text-align:right;">0°</span></div>
-            <div class="row"><span style="width:58px;font-size:11px;">Y Yaw</span><input id="sl-by" type="range" min="-95" max="95" value="0" /><span id="val-by" class="mono" style="width:38px;text-align:right;">0°</span></div>
-            <div class="row"><span style="width:58px;font-size:11px;">Z Roll</span><input id="sl-bz" type="range" min="-145" max="145" value="0" /><span id="val-bz" class="mono" style="width:38px;text-align:right;">0°</span></div>
             <div class="row">
-              <button id="btn-reset-bone" class="btn" style="flex:1;">Reset Bone</button>
-              <button id="btn-reset-pose" class="btn" style="flex:1;">Reset Pose</button>
+              <span class="sec-lbl">CAMERA FOCUS</span>
+              <span class="spacer"></span>
+              <button class="btn sm" data-cam-preset="upper">Upper</button>
+              <button class="btn sm" data-cam-preset="full">Full</button>
+              <button class="btn sm" data-cam-preset="face">Face</button>
+              <button class="btn sm" data-cam-preset="rhand">R Hand</button>
+              <button class="btn sm" data-cam-preset="lhand">L Hand</button>
             </div>
             <div class="row">
-              <button id="btn-import-pose" class="btn" style="flex:1;">Import VRMA / JSON</button>
-              <button id="btn-export-pose" class="btn" style="flex:1;">Export VRMPose</button>
+              <label class="row" style="font-size:11.5px;flex:1;"><input type="checkbox" id="chk-manual-pose" /> Pose Edit Active</label>
+              <select id="sel-pose-layer" style="width:122px;">
+                <option value="lock">Full Pose Lock</option>
+                <option value="additive">Additive Mix</option>
+              </select>
+            </div>
+            <div class="row">
+              <label class="row" style="font-size:11.5px;flex:1;"><input type="checkbox" id="chk-show-handles" checked /> 3D Bone Gizmos (Shift=Roll Z)</label>
+              <button id="btn-mirror-pose" class="btn sm">Mirror L ↔ R</button>
             </div>
           </div>
-          <div id="pose-status" class="sub-status">22 fixed humanoid bones • Anatomical clamps ON</div>
+
+          <div class="card">
+            <div class="row">
+              <span class="sec-lbl">POSE PRESET LIBRARY</span>
+              <span class="spacer"></span>
+              <button id="btn-release-pose" class="btn sm" title="Return to live situation AI control">Live AI Mode</button>
+            </div>
+            <div id="pose-preset-host"></div>
+          </div>
+
+          <div class="card">
+            <div class="row"><span class="sec-lbl">GROUP VIEW &amp; 22-BONE X/Y/Z</span><span class="spacer"></span><span id="sel-bone-badge" class="mono" style="color:#7dd3fc;">rightUpperArm</span></div>
+            <div id="bone-group-tabs" class="chips" style="margin-top:0;"></div>
+            <div id="bone-select"></div>
+            <div class="row"><span style="width:54px;font-size:11px;color:#f87171;">X Pitch</span><input id="sl-bx" type="range" step="0.5" min="-95" max="95" value="0" /><span id="val-bx" class="mono" style="width:44px;text-align:right;">0°</span></div>
+            <div class="row"><span style="width:54px;font-size:11px;color:#4ade80;">Y Yaw</span><input id="sl-by" type="range" step="0.5" min="-95" max="95" value="0" /><span id="val-by" class="mono" style="width:44px;text-align:right;">0°</span></div>
+            <div class="row"><span style="width:54px;font-size:11px;color:#38bdf8;">Z Roll</span><input id="sl-bz" type="range" step="0.5" min="-145" max="145" value="0" /><span id="val-bz" class="mono" style="width:44px;text-align:right;">0°</span></div>
+            <div class="row">
+              <button id="btn-reset-bone" class="btn sm" style="flex:1;">Reset Bone</button>
+              <button id="btn-reset-pose" class="btn sm" style="flex:1;">Reset Full Pose</button>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="row">
+              <span class="sec-lbl">HANDS &amp; FINGERS (30 BONES)</span>
+              <span class="spacer"></span>
+              <label class="row" style="font-size:11px;"><input type="checkbox" id="chk-manual-hands" /> Override</label>
+            </div>
+            <div class="sub-status">Left Hand Shape &amp; Curl</div>
+            <div id="hand-chips-left" class="chips" style="margin-top:0;"></div>
+            <div class="row"><span style="width:54px;font-size:11px;">L Curl</span><input id="sl-lh-curl" type="range" min="0" max="100" value="34" /><span style="width:54px;font-size:11px;">L Spread</span><input id="sl-lh-sp" type="range" min="0" max="60" value="8" /></div>
+            <div class="sub-status">Right Hand Shape &amp; Curl</div>
+            <div id="hand-chips-right" class="chips" style="margin-top:0;"></div>
+            <div class="row"><span style="width:54px;font-size:11px;">R Curl</span><input id="sl-rh-curl" type="range" min="0" max="100" value="34" /><span style="width:54px;font-size:11px;">R Spread</span><input id="sl-rh-sp" type="range" min="0" max="60" value="8" /></div>
+          </div>
+
+          <div class="card">
+            <div class="row"><span class="sec-lbl">TIMELINE &amp; EXPORT</span><span class="spacer"></span><button id="btn-kf-add" class="btn sm">+ Key</button><button id="btn-kf-play" class="btn sm">Play</button><button id="btn-kf-clear" class="btn sm">Clear</button></div>
+            <div id="kf-list" class="sub-status">No keyframes captured yet.</div>
+            <div class="row">
+              <input id="inp-save-pose-name" type="text" placeholder="Save custom pose name..." style="flex:1;" />
+              <button id="btn-save-custom-pose" class="btn sm active">Save Pose</button>
+            </div>
+            <div class="row">
+              <button id="btn-import-pose" class="btn sm" style="flex:1;">Import VRMA/JSON</button>
+              <button id="btn-export-vrma" class="btn sm active" style="flex:1;">Export .vrma</button>
+              <button id="btn-export-pose" class="btn sm" style="flex:1;">JSON</button>
+              <button id="btn-snap-png" class="btn sm" style="flex:1;">Snap PNG</button>
+            </div>
+          </div>
+          <div id="pose-status" class="sub-status">22 body + 30 finger bones • Crossfade smoothing ON</div>
         </div>
+
+        <!-- Tab 2: Situation Animator (Per-Situation Animation Mapper) -->
+        <div id="studio-situations" class="scroll" style="display:none;">
+          <div class="card">
+            <div class="row"><span class="sec-lbl">CROSSFADE &amp; TRANSITION TUNING</span><span class="spacer"></span><button id="btn-reset-situations" class="btn sm">Reset Defaults</button></div>
+            <div class="sub-status">Every situation smoothly crossfades without jerks. Assign built-in or saved Pose-It presets to each live state below.</div>
+            <div class="row"><span style="font-size:11.5px;">Crossfade Duration</span><span class="spacer"></span><span id="val-blend-dur" class="mono">0.42s</span></div>
+            <input id="sl-blend-dur" type="range" min="18" max="95" value="42" />
+            <label class="row" style="font-size:11.5px;"><input type="checkbox" id="chk-use-vrma" checked /> Blend subtle talking.vrma posture flavor during speech</label>
+          </div>
+          <div id="situation-list" class="card"></div>
+        </div>
+
+        <!-- Tab 3: Emotion Choreography Lab + LIP SYNC + Blendshapes -->
         <div id="studio-expr" class="scroll" style="display:none;">
-          <label class="row" style="font-size:12px;"><input type="checkbox" id="chk-natural" checked /> Natural / Subtle Mode (no forced faces)</label>
+          <div class="card">
+            <div class="row">
+              <span class="sec-lbl">EMOTION CHOREOGRAPHY LAB</span>
+              <span class="spacer"></span>
+              <label class="row" style="font-size:11px;"><input type="checkbox" id="chk-emo-preview" /> Live Test</label>
+            </div>
+            <div id="emo-chips" class="chips" style="margin-top:2px;"></div>
+            <div class="row"><span style="width:72px;font-size:11px;">Valence</span><input id="sl-val" type="range" min="-100" max="100" value="12" /><span id="val-val" class="mono" style="width:36px;text-align:right;">+0.12</span></div>
+            <div class="row"><span style="width:72px;font-size:11px;">Arousal</span><input id="sl-aro" type="range" min="0" max="100" value="28" /><span id="val-aro" class="mono" style="width:36px;text-align:right;">0.28</span></div>
+            <div class="row"><span style="width:72px;font-size:11px;">Warmth</span><input id="sl-warm" type="range" min="0" max="100" value="48" /><span id="val-warm" class="mono" style="width:36px;text-align:right;">0.48</span></div>
+            <div class="row"><span style="width:72px;font-size:11px;">Cuteness</span><input id="sl-cute" type="range" min="0" max="100" value="55" /><span id="val-cute" class="mono" style="width:36px;text-align:right;">0.55</span></div>
+          </div>
+
+          <label class="row" style="font-size:12px;"><input type="checkbox" id="chk-natural" checked /> Natural / Subtle Mode (mouth-safe damping)</label>
           <div class="card">
             <div class="row"><span style="font-size:11.5px;">Expression Strength</span><span class="spacer"></span><span id="val-expr-str" class="mono">0.55</span></div>
             <input id="sl-expr-str" type="range" min="0" max="100" value="55" />
             <div class="row"><span style="font-size:11.5px;">Lip-Sync Strength</span><span class="spacer"></span><span id="val-lip-str" class="mono">0.62</span></div>
             <input id="sl-lip-str" type="range" min="0" max="100" value="62" />
+            <div class="row"><span style="font-size:11.5px;">Body Motion X/Y/Z</span><span class="spacer"></span><span id="val-motion-str" class="mono">0.88</span></div>
+            <input id="sl-motion-str" type="range" min="0" max="150" value="88" />
             <div class="row"><span style="font-size:11.5px;">Jiggle / Spring Physics</span><span class="spacer"></span><span id="val-jiggle-str" class="mono">1.25</span></div>
             <input id="sl-jiggle-str" type="range" min="0" max="200" value="125" />
           </div>
+
           <div class="card">
             <div class="row"><span class="sec-lbl">LIP SYNC</span><span class="spacer"></span><button id="btn-sweep" class="btn sm">Test A-I-U-E-O</button></div>
             <div id="lipsync-bars"></div>
           </div>
-          <label class="row" style="font-size:12px;"><input type="checkbox" id="chk-manual-expr" /> Manual Blendshape Override</label>
+
+          <div class="card">
+            <div class="sec-lbl">CUSTOM MORPH / PARAM BINDER</div>
+            <div class="row">
+              <select id="sel-bind-morph" style="flex:1;"></select>
+              <select id="sel-bind-trig" style="width:118px;">
+                <option value="speech_amp">Speech Energy</option>
+                <option value="emotion_joy">Emotion: Joy</option>
+                <option value="emotion_shy">Emotion: Shy</option>
+                <option value="periodic">Idle Pulse</option>
+                <option value="constant">Always On</option>
+              </select>
+              <button id="btn-bind-add" class="btn sm">Bind</button>
+            </div>
+            <div id="bind-list" class="sub-status">No custom morph bindings saved.</div>
+          </div>
+
+          <div class="row">
+            <label class="row" style="font-size:11.5px;flex:1;"><input type="checkbox" id="chk-manual-expr" /> Manual Blendshapes</label>
+            <select id="sel-expr-layer" style="width:118px;">
+              <option value="additive">Additive Mix</option>
+              <option value="override">Lock Override</option>
+            </select>
+          </div>
           <div id="expr-sliders" class="card"></div>
           <button id="btn-reset-expr" class="btn">Reset Blendshapes</button>
+        </div>
+
+        <!-- Tab 4: Per-Model Rig Calibration, Bone Axis Sign & WebGL Performance -->
+        <div id="studio-rig" class="scroll" style="display:none;">
+          <div class="card">
+            <div class="sec-lbl">BONE AXIS CALIBRATION (SELECTED BONE)</div>
+            <div id="rig-bone-lbl" class="sub-status ok">Bone: rightUpperArm</div>
+            <div class="row">
+              <label class="row" style="font-size:11.5px;"><input type="checkbox" id="chk-inv-x" /> Flip X</label>
+              <label class="row" style="font-size:11.5px;"><input type="checkbox" id="chk-inv-y" /> Flip Y</label>
+              <label class="row" style="font-size:11.5px;"><input type="checkbox" id="chk-inv-z" /> Flip Z</label>
+            </div>
+            <div class="row"><span style="width:60px;font-size:11px;">Rest X</span><input id="sl-off-x" type="range" min="-45" max="45" value="0" /><span id="val-off-x" class="mono" style="width:36px;">0°</span></div>
+            <div class="row"><span style="width:60px;font-size:11px;">Rest Y</span><input id="sl-off-y" type="range" min="-45" max="45" value="0" /><span id="val-off-y" class="mono" style="width:36px;">0°</span></div>
+            <div class="row"><span style="width:60px;font-size:11px;">Rest Z</span><input id="sl-off-z" type="range" min="-45" max="45" value="0" /><span id="val-off-z" class="mono" style="width:36px;">0°</span></div>
+          </div>
+
+          <div class="card">
+            <div class="sec-lbl">UNIVERSAL BONE REMAPPER (GLB / MIXAMO / MMD)</div>
+            <select id="sel-remap-slot"></select>
+            <select id="sel-remap-raw"></select>
+            <button id="btn-remap-apply" class="btn sm">Assign &amp; Reload Rig</button>
+          </div>
+
+          <div class="card">
+            <div class="sec-lbl">WEBGL MEMORY &amp; TEXTURE DIET</div>
+            <div class="row">
+              <span style="font-size:11.5px;flex:1;">Max Texture Size</span>
+              <select id="sel-max-tex" style="width:140px;">
+                <option value="1024">1024px (Low RAM)</option>
+                <option value="512">512px (Ultra Lean)</option>
+                <option value="2048">2048px (HD Quality)</option>
+              </select>
+            </div>
+            <div id="perf-stats" class="sub-status">Hardware GPU / Binary IPC</div>
+          </div>
+          <button id="btn-save-rig" class="btn active">Save Calibration for This Model</button>
         </div>
       </div>
 
@@ -142,8 +295,8 @@
             <select id="speaker-select"></select>
             <div class="sec-lbl" style="margin-top:4px;">TTS VOICE ENGINE</div>
             <select id="tts-select">
-              <option value="sapi">Windows SAPI Offline (~0 MB)</option>
-              <option value="edge">Edge-TTS Neural (WordBoundary + fallback)</option>
+              <option value="sapi">Windows SAPI Offline (~0 MB, Word/Viseme Events)</option>
+              <option value="edge">Edge-TTS Neural (WordBoundary + SAPI Fallback)</option>
             </select>
             <div class="row" style="margin-top:4px;"><span style="font-size:11.5px;">Speed</span><span class="spacer"></span><span id="val-rate" class="mono">+1</span></div>
             <input id="sl-rate" type="range" min="-3" max="4" value="1" />
@@ -163,7 +316,7 @@
           <button class="ghost" data-close-drawer>Back to Chat</button>
         </div>
         <div class="scroll">
-          <div class="sub-status">Supports VRM 0.x / 1.0, GLB (Mixamo/RPM), Live2D (.model3.json), and 2D PNG sprites. Drop any file onto the stage or load below.</div>
+          <div class="sub-status">Supports VRM 0.x / 1.0, GLB (Mixamo/RPM/MMD), Live2D (.model3.json), and 2D PNG / layered sprites. Drop any file onto the stage or load below.</div>
           <div id="cap-card" class="card mono" style="font-size:11px;color:#cbd5e1;"></div>
           <div class="row">
             <button id="btn-pick-model" class="btn" style="flex:1;">Load Avatar File...</button>

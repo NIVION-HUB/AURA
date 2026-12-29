@@ -41,12 +41,12 @@ def export_and_verify_onnx(
         (dummy_audio, dummy_style),
         str(onnx_out),
         input_names=["audio_feats", "style_id"],
-        output_names=["bones_deg", "micro_ctrl"],
+        output_names=["bones_deg", "face_affect"],
         dynamic_axes={
             "audio_feats": {0: "batch", 1: "time"},
             "style_id": {0: "batch"},
             "bones_deg": {0: "batch", 1: "time"},
-            "micro_ctrl": {0: "batch", 1: "time"},
+            "face_affect": {0: "batch", 1: "time"},
         },
         opset_version=17,
         do_constant_folding=True,
@@ -89,7 +89,7 @@ def export_and_verify_onnx(
 if __name__ == "__main__":
     p = argparse.ArgumentParser()
     p.add_argument("--ckpt", type=Path, default=None)
-    p.add_argument("--out", type=Path, default=Path("models_ml/causal_motion_v1.onnx"))
+    p.add_argument("--out", type=Path, default=Path("models_ml/causal_motion_v2.onnx"))
     args = p.parse_args()
     stats = export_and_verify_onnx(args.ckpt, args.out)
     print("ONNX export verified:", stats)

@@ -13,13 +13,15 @@ use audio_priority::{
     enumerate_audio_devices, find_cpal_input, pcm16_rms, record_utterance_with_failover,
     AudioStateView, MicPriorityManager,
 };
-use bone_schema::{export_vrm_pose_json, import_vrm_pose_json, load_vrma_quats, parse_vrma_quats_from_bytes};
-use config::{ApiInfo, AuraConfig, StudioPrefs};
+use base64::engine::general_purpose::STANDARD as B64;
+use base64::Engine;
+use bone_schema::{export_vrm_pose_json, export_vrma_file, import_vrm_pose_json, load_vrma_clip, parse_vrma_clip_from_bytes};
+use config::{ApiInfo, AuraConfig, RigCalibration, StudioPrefs};
 use cpal::traits::{DeviceTrait, StreamTrait};
-use emotion_director::{classify_text_cue, normalize_action, normalize_emotion};
+use emotion_director::{classify_text_cue, normalize_action, normalize_emotion, EmotionOverride};
 use gemini_client::GeminiClient;
 use motion_onnx::MotionEngine;
-use protocol::{CueEvent, CueSegment, LipSyncState, MotionFrameV2};
+use protocol::{pack_motion_binary_b64, CueEvent, CueSegment, LipSyncState, MotionFrameV2};
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -96,23 +98,56 @@ impl AssetServerHandle {
                     continue;
                 };
 
-                match fs::File::open(&path) {
-                    Ok(f) => {
-                        let ctype = guess_mime(&path);
-                        let mut resp = Response::from_file(f);
-                        if let Ok(h) = Header::from_bytes(&b"Content-Type"[..], ctype.as_bytes()) {
-                            resp.add_header(h);
+                match fs::metadata(&path) {
+                    Ok(meta) => {
+                        let mtime = meta
+                            .modified()
+                            .ok()
+                            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                            .map(|d| d.as_nanos())
+                            .unwrap_or(0);
+                        let etag = format!("\"{}-{mtime}\"", meta.len());
+                        let if_none_match = request
+                            .headers()
+                            .iter()
+                            .find(|h| h.field.as_str().as_str().eq_ignore_ascii_case("if-none-match"))
+                            .map(|h| h.value.as_str().to_string());
+                        if if_none_match.as_deref() == Some(etag.as_str()) {
+                            let mut resp = Response::empty(304);
+                            if let Ok(h) = Header::from_bytes(&b"Access-Control-Allow-Origin"[..], &b"*"[..]) {
+                                resp.add_header(h);
+                            }
+                            if let Ok(h) = Header::from_bytes(&b"ETag"[..], etag.as_bytes()) {
+                                resp.add_header(h);
+                            }
+                            let _ = request.respond(resp);
+                            continue;
                         }
-                        if let Ok(h) = Header::from_bytes(&b"Access-Control-Allow-Origin"[..], &b"*"[..]) {
-                            resp.add_header(h);
+                        match fs::File::open(&path) {
+                            Ok(f) => {
+                                let ctype = guess_mime(&path);
+                                let mut resp = Response::from_file(f);
+                                if let Ok(h) = Header::from_bytes(&b"Content-Type"[..], ctype.as_bytes()) {
+                                    resp.add_header(h);
+                                }
+                                if let Ok(h) = Header::from_bytes(&b"Access-Control-Allow-Origin"[..], &b"*"[..]) {
+                                    resp.add_header(h);
+                                }
+                                if let Ok(h) = Header::from_bytes(&b"ETag"[..], etag.as_bytes()) {
+                                    resp.add_header(h);
+                                }
+                                if let Ok(h) = Header::from_bytes(&b"Cache-Control"[..], &b"public, max-age=60, must-revalidate"[..]) {
+                                    resp.add_header(h);
+                                }
+                                let _ = request.respond(resp);
+                            }
+                            Err(_) => {
+                                let _ = request.respond(Response::from_string("Read error").with_status_code(404));
+                            }
                         }
-                        if let Ok(h) = Header::from_bytes(&b"Cache-Control"[..], &b"no-store"[..]) {
-                            resp.add_header(h);
-                        }
-                        let _ = request.respond(resp);
                     }
                     Err(_) => {
-                        let _ = request.respond(Response::from_string("Read error").with_status_code(404));
+                        let _ = request.respond(Response::from_string("Not found").with_status_code(404));
                     }
                 }
             }
@@ -214,6 +249,7 @@ struct AuraRuntime {
     audio_mgr: Mutex<MicPriorityManager>,
     gemini: tokio::sync::Mutex<GeminiClient>,
     prefs: Mutex<StudioPrefs>,
+    emotion_override: Mutex<EmotionOverride>,
     motion: Mutex<MotionEngine>,
     asset_server: AssetServerHandle,
     active_speech: Mutex<Option<ActiveSpeech>>,
@@ -248,10 +284,13 @@ impl AuraRuntime {
 struct InitState {
     model_url: String,
     model_name: String,
-    talking_pose: HashMap<String, [f32; 4]>,
+    talking_pose: Value,
+    talking_clip: Value,
+    rig_calibration: RigCalibration,
     camera_mode: String,
     studio_prefs: StudioPrefs,
     api_info: ApiInfo,
+    onnx_active: bool,
 }
 
 fn unix_ms() -> u64 {
@@ -324,22 +363,26 @@ fn build_akira_sync_speech(
     let dur = duration_sec.max(0.25);
     let mut cues = if !segments.is_empty() {
         emotion_director::build_cue_timeline(&text, dur, &segments)
-    } else {
-        let (em, act, inten) = if emotion.trim().is_empty() {
-            classify_text_cue(&text, "neutral")
-        } else {
-            (
-                normalize_emotion(&emotion, "neutral"),
-                normalize_action(&action, "talk_active"),
-                intensity.clamp(0.25, 1.0),
-            )
-        };
+    } else if action.trim().is_empty() {
+        let fb_em = if emotion.trim().is_empty() { "neutral" } else { emotion.trim() };
+        let (cem, cact, cin) = classify_text_cue(&text, fb_em);
+        let final_em = if emotion.trim().is_empty() { cem } else { normalize_emotion(&emotion, &cem) };
+        let final_in = if intensity > 0.05 { intensity.clamp(0.25, 1.0) } else { cin };
         vec![CueEvent {
             start_sec: 0.0,
             end_sec: dur,
-            emotion: em,
-            action: act,
-            intensity: inten,
+            emotion: final_em,
+            action: cact,
+            intensity: final_in,
+            text: text.clone(),
+        }]
+    } else {
+        vec![CueEvent {
+            start_sec: 0.0,
+            end_sec: dur,
+            emotion: normalize_emotion(&emotion, "neutral"),
+            action: normalize_action(&action, "talk_active"),
+            intensity: intensity.clamp(0.25, 1.0),
             text: text.clone(),
         }]
     };
@@ -439,16 +482,38 @@ fn get_init_state(state: State<'_, Arc<AuraRuntime>>) -> InitState {
         .unwrap_or("akira.vrm")
         .to_string();
     let vrma_path = cfg.talking_vrma_path();
-    let talking_pose = load_vrma_quats(&vrma_path).unwrap_or_default();
+    let parsed = load_vrma_clip(&vrma_path).unwrap_or_else(|_| json!({ "pose": {}, "clip": {} }));
     let prefs = state.prefs.lock().unwrap().clone();
+    let rig_cal = cfg.load_rig_calibration(&model_name);
+    let onnx_active = state.motion.lock().map(|m| m.onnx_active).unwrap_or(false);
     InitState {
         model_url: state.asset_server.url_for_file(&model_path),
-        model_name,
-        talking_pose,
+        model_name: model_name.clone(),
+        talking_pose: parsed["pose"].clone(),
+        talking_clip: parsed["clip"].clone(),
+        rig_calibration: rig_cal,
         camera_mode: cfg.camera_mode(),
         studio_prefs: prefs,
         api_info: cfg.api_info(),
+        onnx_active,
     }
+}
+
+#[tauri::command]
+fn set_emotion_override(override_state: EmotionOverride, state: State<'_, Arc<AuraRuntime>>) {
+    if let Ok(mut ov) = state.emotion_override.lock() {
+        *ov = override_state;
+    }
+}
+
+#[tauri::command]
+fn load_rig_calibration(model_name: String, state: State<'_, Arc<AuraRuntime>>) -> RigCalibration {
+    state.config.lock().unwrap().load_rig_calibration(&model_name)
+}
+
+#[tauri::command]
+fn save_rig_calibration(model_name: String, calibration: RigCalibration, state: State<'_, Arc<AuraRuntime>>) {
+    state.config.lock().unwrap().save_rig_calibration(&model_name, &calibration);
 }
 
 #[tauri::command]
@@ -758,8 +823,8 @@ async fn import_pose_dialog(state: State<'_, Arc<AuraRuntime>>) -> Result<Value,
         .unwrap_or("pose")
         .to_string();
     if name.to_ascii_lowercase().ends_with(".vrma") {
-        let quats = load_vrma_quats(&path)?;
-        Ok(json!({ "kind": "vrma", "name": name, "pose": quats }))
+        let parsed = load_vrma_clip(&path)?;
+        Ok(json!({ "kind": "vrma", "name": name, "pose": parsed["pose"], "clip": parsed["clip"] }))
     } else {
         let txt = fs::read_to_string(&path).map_err(|e| e.to_string())?;
         let val: Value = serde_json::from_str(&txt).map_err(|e| e.to_string())?;
@@ -794,6 +859,74 @@ async fn export_pose_dialog(
         .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or("pose.json")
+        .to_string();
+    Ok(json!({ "saved": name }))
+}
+
+#[tauri::command]
+async fn export_vrma_dialog(
+    frames: Vec<HashMap<String, [f32; 3]>>,
+    frame_step_sec: Option<f32>,
+    state: State<'_, Arc<AuraRuntime>>,
+) -> Result<Value, String> {
+    let root = state.config.lock().unwrap().root_dir.clone();
+    let save_dir = root.join("assets").join("poses");
+    let picked = tokio::task::spawn_blocking(move || {
+        rfd::FileDialog::new()
+            .set_title("Export VRM Animation (.vrma)")
+            .set_directory(save_dir)
+            .set_file_name("akira_pose_it.vrma")
+            .add_filter("VRM Animation (.vrma)", &["vrma"])
+            .save_file()
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+
+    let Some(path) = picked else {
+        return Ok(Value::Null);
+    };
+    export_vrma_file(&frames, frame_step_sec.unwrap_or(0.65), &path)?;
+    let name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("pose.vrma")
+        .to_string();
+    Ok(json!({ "saved": name }))
+}
+
+#[tauri::command]
+async fn save_png_dialog(
+    data_url_b64: String,
+    default_name: Option<String>,
+    state: State<'_, Arc<AuraRuntime>>,
+) -> Result<Value, String> {
+    let root = state.config.lock().unwrap().root_dir.clone();
+    let save_dir = root.join("assets").join("poses");
+    let fname = default_name.unwrap_or_else(|| "aura_snapshot.png".to_string());
+    let picked = tokio::task::spawn_blocking(move || {
+        rfd::FileDialog::new()
+            .set_title("Save Avatar Snapshot PNG")
+            .set_directory(save_dir)
+            .set_file_name(&fname)
+            .add_filter("PNG Image", &["png"])
+            .save_file()
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+
+    let Some(path) = picked else {
+        return Ok(Value::Null);
+    };
+    let clean = data_url_b64.split(',').last().unwrap_or(&data_url_b64).trim();
+    let raw = B64.decode(clean).map_err(|e| format!("Invalid PNG base64: {e}"))?;
+    if let Some(p) = path.parent() {
+        let _ = fs::create_dir_all(p);
+    }
+    fs::write(&path, raw).map_err(|e| e.to_string())?;
+    let name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("snapshot.png")
         .to_string();
     Ok(json!({ "saved": name }))
 }
@@ -868,8 +1001,8 @@ async fn pick_avatar_file(state: State<'_, Arc<AuraRuntime>>) -> Result<Value, S
 #[tauri::command]
 fn parse_vrma_bytes(name: String, bytes: Vec<u8>) -> Result<Value, String> {
     let _ = Cursor::new(&bytes);
-    let quats = parse_vrma_quats_from_bytes(&bytes)?;
-    Ok(json!({ "kind": "vrma", "name": name, "pose": quats }))
+    let parsed = parse_vrma_clip_from_bytes(&bytes)?;
+    Ok(json!({ "kind": "vrma", "name": name, "pose": parsed["pose"], "clip": parsed["clip"] }))
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -893,6 +1026,7 @@ pub fn run() {
         audio_mgr: Mutex::new(mic_mgr),
         gemini: tokio::sync::Mutex::new(GeminiClient::new()),
         prefs: Mutex::new(prefs),
+        emotion_override: Mutex::new(EmotionOverride::default()),
         motion: Mutex::new(motion),
         asset_server,
         active_speech: Mutex::new(None),
@@ -914,9 +1048,10 @@ pub fn run() {
             let app_handle = app.handle().clone();
             let rt_loop = rt_setup.clone();
 
-            // 30 Hz motion + lip-sync frame emitter
+            // 30 Hz zero-GC binary motion emitter + delta cue emitter
             tauri::async_runtime::spawn(async move {
                 let mut interval = tokio::time::interval(std::time::Duration::from_millis(33));
+                let mut prev_cue_sig = (String::new(), String::new(), String::new(), String::new(), String::new());
                 loop {
                     interval.tick().await;
                     let t_sec = rt_loop.started_at.elapsed().as_secs_f32();
@@ -955,14 +1090,46 @@ pub fn run() {
 
                     let app_st = rt_loop.app_state.lock().map(|s| s.clone()).unwrap_or_else(|_| "idle".into());
                     let prefs = rt_loop.prefs.lock().map(|p| p.clone()).unwrap_or_default();
+                    let ov = rt_loop.emotion_override.lock().map(|o| o.clone()).unwrap_or_default();
                     let mic_lvl = rt_loop.mic_level.lock().map(|m| *m).unwrap_or(0.0);
 
-                    let (expr, pose, mut tuning) = rt_loop
-                        .motion
-                        .lock()
-                        .unwrap()
-                        .build_expression_and_pose(t_sec, &app_st, speaking, &lip, &spec, cue.as_ref(), &prefs);
+                    let (expr, pose, affect, mut tuning, bone_deltas, micro_face, onnx_on) = {
+                        let mut m = rt_loop.motion.lock().unwrap();
+                        let (ex, ps, af, tu) = m.build_expression_and_pose(
+                            t_sec,
+                            &app_st,
+                            speaking,
+                            &lip,
+                            &spec,
+                            cue.as_ref(),
+                            &prefs,
+                            Some(&ov),
+                        );
+                        (ex, ps, af, tu, m.last_bone_deltas, m.last_micro_face, m.onnx_active)
+                    };
                     tuning.mic_level = mic_lvl;
+
+                    let sig = (
+                        app_st.clone(),
+                        expr.emotion.clone(),
+                        pose.action.clone(),
+                        lip.word.clone(),
+                        lip.cue_text.clone(),
+                    );
+                    if sig != prev_cue_sig {
+                        prev_cue_sig = sig;
+                        let _ = app_handle.emit(
+                            "aura://motion-cues",
+                            json!({
+                                "appState": app_st,
+                                "emotion": expr.emotion,
+                                "action": pose.action,
+                                "word": lip.word,
+                                "phoneme": lip.phoneme,
+                                "cueText": lip.cue_text,
+                            }),
+                        );
+                    }
 
                     let frame = MotionFrameV2 {
                         v: 2,
@@ -971,10 +1138,18 @@ pub fn run() {
                         speaking,
                         lip_sync: lip,
                         expression: expr,
+                        affect,
                         pose,
                         tuning,
                     };
-                    let _ = app_handle.emit("aura://motion-frame", &frame);
+                    let bin_b64 = pack_motion_binary_b64(
+                        &frame,
+                        &bone_deltas,
+                        &micro_face,
+                        onnx_on,
+                        if spec.word_onset { 1.0 } else { 0.0 },
+                    );
+                    let _ = app_handle.emit("aura://motion-bin", &bin_b64);
                 }
             });
 
@@ -990,9 +1165,16 @@ pub fn run() {
                     let rt_i = rt_cmd.clone();
                     match cmd {
                         AkiraInboundCmd::Hello { .. } | AkiraInboundCmd::Ping => {}
-                        AkiraInboundCmd::State { app_state, .. } => {
-                            if !app_state.is_empty() {
-                                rt_i.set_app_state(&app_state);
+                        AkiraInboundCmd::State { app_state, action, .. } => {
+                            let target = if action.eq_ignore_ascii_case("focused") || action.eq_ignore_ascii_case("working") {
+                                "focused"
+                            } else if !app_state.is_empty() {
+                                app_state.as_str()
+                            } else {
+                                ""
+                            };
+                            if !target.is_empty() {
+                                rt_i.set_app_state(target);
                             }
                         }
                         AkiraInboundCmd::SpeakSync {
@@ -1078,9 +1260,14 @@ pub fn run() {
             save_studio_prefs,
             import_pose_dialog,
             export_pose_dialog,
+            export_vrma_dialog,
+            save_png_dialog,
             list_assets,
             pick_avatar_file,
             parse_vrma_bytes,
+            set_emotion_override,
+            load_rig_calibration,
+            save_rig_calibration,
         ])
         .run(tauri::generate_context!())
         .expect("error while running AURA Tauri application");

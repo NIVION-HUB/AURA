@@ -222,6 +222,7 @@ pub fn load_vrma_clip(path: &Path) -> Result<Value, String> {
 
 /// Parse first-frame VRM 1.0 normalized [x,y,z,w] quaternions from raw .vrma GLB bytes.
 /// Note: VrmAvatarAdapter on frontend automatically flips (-x, y, -z, w) ONLY for VRM 0.x.
+#[allow(dead_code)]
 pub fn parse_vrma_quats_from_bytes(raw: &[u8]) -> Result<HashMap<String, [f32; 4]>, String> {
     let clip = parse_vrma_clip_from_bytes(raw)?;
     let mut out = HashMap::new();
@@ -235,6 +236,7 @@ pub fn parse_vrma_quats_from_bytes(raw: &[u8]) -> Result<HashMap<String, [f32; 4
     Ok(out)
 }
 
+#[allow(dead_code)]
 pub fn load_vrma_quats(path: &Path) -> Result<HashMap<String, [f32; 4]>, String> {
     let raw = fs::read(path).map_err(|e| format!("Read VRMA failed: {e}"))?;
     parse_vrma_quats_from_bytes(&raw)
@@ -288,4 +290,154 @@ pub fn export_vrm_pose_json(pose_deg: &HashMap<String, [f32; 3]>, out_path: &Pat
     }
     let body = serde_json::to_string_pretty(&Value::Object(map)).map_err(|e| e.to_string())?;
     fs::write(out_path, body).map_err(|e| e.to_string())
+}
+
+/// Build a binary GLB implementing VRM 1.0 `VRMC_vrm_animation` (single pose or multi-keyframe clip).
+pub fn build_vrma_bytes(pose_frames: &[HashMap<String, [f32; 3]>], frame_step_sec: f32) -> Result<Vec<u8>, String> {
+    if pose_frames.is_empty() {
+        return Err("Cannot export empty VRMA keyframe list.".to_string());
+    }
+    let step = frame_step_sec.max(0.05);
+    let key_frames: Vec<HashMap<String, [f32; 3]>> = if pose_frames.len() == 1 {
+        vec![pose_frames[0].clone(), pose_frames[0].clone()]
+    } else {
+        pose_frames.to_vec()
+    };
+
+    let mut active_bones: Vec<&'static str> = Vec::new();
+    for &bid in FIXED_BONE_IDS {
+        let non_zero = key_frames.iter().any(|f| {
+            let v = f.get(bid).copied().unwrap_or([0.0, 0.0, 0.0]);
+            v.iter().any(|a| a.abs() > 0.05)
+        });
+        if bid == "hips" || non_zero {
+            active_bones.push(bid);
+        }
+    }
+
+    let times: Vec<f32> = (0..key_frames.len())
+        .map(|i| if pose_frames.len() == 1 { i as f32 } else { i as f32 * step })
+        .collect();
+    let max_t = *times.last().unwrap_or(&1.0);
+    let min_t = *times.first().unwrap_or(&0.0);
+
+    let mut bin_buf: Vec<u8> = Vec::new();
+    for &t in &times {
+        bin_buf.extend_from_slice(&t.to_le_bytes());
+    }
+    let time_byte_len = times.len() * 4;
+
+    let mut nodes = Vec::new();
+    let mut human_bones = serde_json::Map::new();
+    let mut buffer_views = vec![json!({ "buffer": 0, "byteOffset": 0, "byteLength": time_byte_len })];
+    let mut accessors = vec![json!({
+        "bufferView": 0,
+        "componentType": 5126,
+        "count": times.len(),
+        "type": "SCALAR",
+        "min": [min_t],
+        "max": [max_t]
+    })];
+    let mut samplers = Vec::new();
+    let mut channels = Vec::new();
+
+    for (idx, &bid) in active_bones.iter().enumerate() {
+        let q0 = euler_xyz_deg_to_quat(clamp_bone_deg(bid, key_frames[0].get(bid).copied().unwrap_or([0.0, 0.0, 0.0])));
+        nodes.push(json!({ "name": bid, "rotation": q0 }));
+        human_bones.insert(bid.to_string(), json!({ "node": idx }));
+
+        let bv_off = bin_buf.len();
+        for kf in &key_frames {
+            let deg = clamp_bone_deg(bid, kf.get(bid).copied().unwrap_or([0.0, 0.0, 0.0]));
+            let q = euler_xyz_deg_to_quat(deg);
+            for comp in q {
+                bin_buf.extend_from_slice(&comp.to_le_bytes());
+            }
+        }
+        let bv_idx = buffer_views.len();
+        buffer_views.push(json!({ "buffer": 0, "byteOffset": bv_off, "byteLength": key_frames.len() * 16 }));
+        let acc_idx = accessors.len();
+        accessors.push(json!({
+            "bufferView": bv_idx,
+            "componentType": 5126,
+            "count": key_frames.len(),
+            "type": "VEC4"
+        }));
+        let samp_idx = samplers.len();
+        samplers.push(json!({ "input": 0, "interpolation": "LINEAR", "output": acc_idx }));
+        channels.push(json!({
+            "sampler": samp_idx,
+            "target": { "node": idx, "path": "rotation" }
+        }));
+    }
+
+    while bin_buf.len() % 4 != 0 {
+        bin_buf.push(0);
+    }
+
+    let scene_nodes: Vec<usize> = (0..active_bones.len()).collect();
+    let gltf_json = json!({
+        "asset": { "version": "2.0", "generator": "AURA Pose-It Studio" },
+        "extensionsUsed": ["VRMC_vrm_animation"],
+        "scenes": [{ "nodes": scene_nodes }],
+        "scene": 0,
+        "nodes": nodes,
+        "animations": [{ "name": "aura_pose_it", "channels": channels, "samplers": samplers }],
+        "accessors": accessors,
+        "bufferViews": buffer_views,
+        "buffers": [{ "byteLength": bin_buf.len() }],
+        "extensions": {
+            "VRMC_vrm_animation": {
+                "specVersion": "1.0",
+                "humanoid": { "humanBones": human_bones }
+            }
+        }
+    });
+
+    let mut json_bytes = serde_json::to_vec(&gltf_json).map_err(|e| e.to_string())?;
+    while json_bytes.len() % 4 != 0 {
+        json_bytes.push(0x20);
+    }
+    let total_len = 12 + 8 + json_bytes.len() + 8 + bin_buf.len();
+    let mut out = Vec::with_capacity(total_len);
+    out.extend_from_slice(b"glTF");
+    out.extend_from_slice(&2u32.to_le_bytes());
+    out.extend_from_slice(&(total_len as u32).to_le_bytes());
+    out.extend_from_slice(&(json_bytes.len() as u32).to_le_bytes());
+    out.extend_from_slice(b"JSON");
+    out.extend_from_slice(&json_bytes);
+    out.extend_from_slice(&(bin_buf.len() as u32).to_le_bytes());
+    out.extend_from_slice(b"BIN\0");
+    out.extend_from_slice(&bin_buf);
+    Ok(out)
+}
+
+pub fn export_vrma_file(
+    pose_frames: &[HashMap<String, [f32; 3]>],
+    frame_step_sec: f32,
+    out_path: &Path,
+) -> Result<(), String> {
+    let bytes = build_vrma_bytes(pose_frames, frame_step_sec)?;
+    if let Some(p) = out_path.parent() {
+        let _ = fs::create_dir_all(p);
+    }
+    fs::write(out_path, bytes).map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_vrma_export_round_trip() {
+        let mut f0 = HashMap::new();
+        f0.insert("rightUpperArm".to_string(), [-18.0, 10.0, -45.0]);
+        let mut f1 = HashMap::new();
+        f1.insert("rightUpperArm".to_string(), [-28.0, 12.0, -35.0]);
+        let raw = build_vrma_bytes(&[f0, f1], 0.5).expect("vrma encode");
+        let parsed = parse_vrma_clip_from_bytes(&raw).expect("vrma parse");
+        assert!(parsed["pose"]["rightUpperArm"].is_array());
+        let dur = parsed["clip"]["duration_sec"].as_f64().unwrap_or(0.0);
+        assert!((dur - 0.5).abs() < 0.01);
+    }
 }

@@ -1,8 +1,7 @@
-"""Verification tests for AURA training pipeline: SMPL-X/BVH retargeting, strict causality, bounds & ONNX export."""
+"""Verification tests for AURA v2 training pipeline: SMPL-X/EMAGE/BVH retargeting, causal invariance, bounds."""
 
 from __future__ import annotations
 
-import os
 import sys
 import tempfile
 from pathlib import Path
@@ -16,6 +15,7 @@ if str(ROOT) not in sys.path:
 
 from training.causal_motion_net import CausalMotionNet
 from training.losses import CausalMotionLoss
+from training.prepare_emage import flame_exp_to_face16
 from training.prepare_zeroeggs import parse_bvh_rotations
 from training.smplx_to_vrm22 import (
     BONE_LIMITS_DEG,
@@ -34,6 +34,10 @@ def test_smplx_and_audio_feature_shapes():
     assert np.all(bones <= BONE_LIMITS_DEG[..., 1] + 1e-4)
     assert len(FIXED_BONES_22) == 22
 
+    face16 = flame_exp_to_face16(np.random.randn(t_mocap, 50).astype(np.float32))
+    assert face16.shape == (t_mocap, 16)
+    assert np.all(face16 >= 0.0) and np.all(face16 <= 1.0)
+
     sr = 16000
     t_sec = 2.0
     t_grid = np.linspace(0, t_sec, int(sr * t_sec), dtype=np.float32)
@@ -47,27 +51,29 @@ def test_causal_invariance_and_bounds():
     model = CausalMotionNet().eval()
     style = torch.tensor([1], dtype=torch.long)
 
-    # Perturbing future frames [16..] must NOT change predictions for [0..15]
+    # Perturbing future frames [16..] must NOT change predictions for [0..15] on BOTH bones and 16-ch face affect
     x1 = torch.randn(1, 32, 27)
     x2 = x1.clone()
     x2[:, 16:, :] += 5.0
 
     with torch.no_grad():
-        b1, m1 = model(x1, style)
-        b2, m2 = model(x2, style)
+        b1, f1 = model(x1, style)
+        b2, f2 = model(x2, style)
 
     assert b1.shape == (1, 32, 22, 3)
-    assert m1.shape == (1, 32, 3)
-    max_leak = float(torch.max(torch.abs(b1[:, :16] - b2[:, :16])).item())
-    assert max_leak < 1e-5, f"Future frames leaked into causal prefix: {max_leak}"
+    assert f1.shape == (1, 32, 16)
+    max_bone_leak = float(torch.max(torch.abs(b1[:, :16] - b2[:, :16])).item())
+    max_face_leak = float(torch.max(torch.abs(f1[:, :16] - f2[:, :16])).item())
+    assert max_bone_leak < 1e-5, f"Future frames leaked into causal bone prefix: {max_bone_leak}"
+    assert max_face_leak < 1e-5, f"Future frames leaked into causal face prefix: {max_face_leak}"
 
     low = torch.from_numpy(BONE_LIMITS_DEG[..., 0]).view(1, 1, 22, 3)
     high = torch.from_numpy(BONE_LIMITS_DEG[..., 1]).view(1, 1, 22, 3)
     assert torch.all(b1 >= low - 1e-4) and torch.all(b1 <= high + 1e-4)
 
     crit = CausalMotionLoss()
-    losses = crit(b1, torch.zeros_like(b1), x1)
-    assert float(losses["total"].item()) > 0.0
+    losses = crit(b1, torch.zeros_like(b1), x1, f1, torch.zeros_like(f1))
+    assert float(losses["total"].item()) > 0.0 and float(losses["face"].item()) >= 0.0
 
 
 def test_bvh_parser_and_optional_onnx():
@@ -105,7 +111,6 @@ Frame Time: 0.033333
         assert arr.shape == (2, 22, 3)
         assert np.isclose(arr[0, 0, 0], 2.0, atol=1e-4)
 
-    # Check ONNX export when optional onnx/onnxscript package is installed
     try:
         import onnx  # noqa: F401
         from training.export_onnx import export_and_verify_onnx

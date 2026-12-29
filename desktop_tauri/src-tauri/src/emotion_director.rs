@@ -6,6 +6,8 @@ pub const VALID_EMOTIONS: &[&str] = &["neutral", "joy", "fun", "sorrow", "angry"
 pub const VALID_ACTIONS: &[&str] = &[
     "idle", "talk_active", "wave", "nod", "shake_head", "think",
     "celebrate", "shrug", "bow", "lean_in", "tilt_curious", "sigh", "point",
+    "present", "shy_pose", "focused", "surprised_pose",
+    "hands_hips", "arms_crossed", "hands_behind", "peace_pose",
 ];
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -111,10 +113,14 @@ pub fn normalize_action(raw: &str, default: &str) -> String {
         "cheer" | "yay" => "celebrate",
         "sorry" | "thank" | "apologize" => "bow",
         "unsure" | "idk" => "shrug",
-        "listen" => "lean_in",
+        "listen" | "listening" => "lean_in",
         "curious" | "tilt" => "tilt_curious",
         "talk" => "talk_active",
-        "explain" => "point",
+        "explain" | "explaining" | "presenting" => "present",
+        "shy" | "blush" => "shy_pose",
+        "work" | "working" | "coding" => "focused",
+        "surprised" | "wow" => "surprised_pose",
+        "peace" => "peace_pose",
         _ => default,
     }
     .to_string()
@@ -163,17 +169,20 @@ pub fn classify_text_cue(text: &str, default_emotion: &str) -> (String, String, 
     }
 
     let rules: &[(&str, &str, &str, f32)] = &[
-        (r"(?i)\b(hi|hello|hey|good morning|good evening|welcome back|goodbye|bye)\b", "joy", "wave", 0.56),
-        (r"(?i)\b(thank you|thanks|grateful|my pleasure|apologies|excuse me)\b", "fun", "bow", 0.52),
-        (r"(?i)\b(sorry|sad|unfortunately|regret|miss you|heartbroken|tough day)\b", "sorrow", "sigh", 0.55),
-        (r"(?i)\b(awesome|amazing|congrats|congratulations|hurray|yay|brilliant|fantastic)\b", "joy", "celebrate", 0.68),
-        (r"(?i)\b(angry|furious|annoyed|unacceptable|frustrat|terrible)\b", "angry", "shake_head", 0.55),
-        (r"(?i)\b(wow|whoa|no way|unexpected|surpris|shock|incredible)\b", "surprised", "tilt_curious", 0.58),
-        (r"(?i)\b(blush|cute|flatter|sweet|shy|embarrass|aww)\b", "shy", "tilt_curious", 0.52),
-        (r"(?i)\b(hmm|let me think|wonder|analyze|consider|figure out|perhaps|maybe)\b", "neutral", "think", 0.50),
-        (r"(?i)\b(not sure|don't know|dunno|hard to say|depends)\b", "neutral", "shrug", 0.48),
-        (r"(?i)\b(yes|sure|absolutely|of course|got it|understood|agreed|okay|ok)\b", "fun", "nod", 0.48),
-        (r"(?i)\b(happy|great|glad|nice|smile|laugh|haha|fun|enjoy|wonderful)\b", "joy", "nod", 0.50),
+        (r"(?i)\b(hi|hello|hey|good morning|good evening|welcome back|goodbye|bye)\b", "joy", "wave", 0.62),
+        (r"(?i)\b(blush|cute|flatter|sweet|shy|embarrass|aww)\b", "shy", "shy_pose", 0.58),
+        (r"(?i)\b(awesome|amazing|congrats|congratulations|hurray|yay|brilliant|fantastic)\b", "joy", "celebrate", 0.72),
+        (r"(?i)\b(wow|whoa|no way|unexpected|surpris|shock|incredible)\b", "surprised", "surprised_pose", 0.64),
+        (r"(?i)\b(thank you|thanks|grateful|my pleasure|apologies|excuse me)\b", "fun", "bow", 0.56),
+        (r"(?i)\b(sorry|sad|unfortunately|regret|miss you|heartbroken|tough day)\b", "sorrow", "sigh", 0.58),
+        (r"(?i)\b(angry|furious|annoyed|unacceptable|frustrat|terrible)\b", "angry", "shake_head", 0.58),
+        (r"(?i)\b(hmm|let me think|wonder|consider|figure out|perhaps|maybe)\b", "neutral", "think", 0.54),
+        (r"(?i)\b(scanning|executing|running|building|analyzing|checking|working|focused|task)\b", "neutral", "focused", 0.54),
+        (r"(?i)\b(explain|here is|let me show|firstly|because|how it works|step by step|present|feature|point out)\b", "fun", "present", 0.58),
+        (r"(?i)\b(look here|notice|right there|point)\b", "fun", "point", 0.58),
+        (r"(?i)\b(not sure|don't know|dunno|hard to say|depends)\b", "neutral", "shrug", 0.54),
+        (r"(?i)\b(yes|sure|absolutely|of course|got it|understood|agreed|okay|ok)\b", "fun", "nod", 0.52),
+        (r"(?i)\b(happy|great|glad|nice|smile|laugh|haha|fun|enjoy|wonderful)\b", "joy", "peace_pose", 0.56),
     ];
 
     let mut emotion = normalize_emotion(default_emotion, "neutral");
@@ -265,8 +274,15 @@ pub fn parse_director_response(raw_text: &str) -> DirectedReply {
     let reply = sanitize_spoken_text(raw_text);
     let sents = split_sentences(&reply);
     let mut segs = Vec::new();
-    for s in sents {
-        let (em, act, inten) = classify_text_cue(&s, "neutral");
+    for (idx, s) in sents.into_iter().enumerate() {
+        let (em, mut act, inten) = classify_text_cue(&s, "neutral");
+        if idx > 0 && act == "talk_active" && segs.last().map(|p: &CueSegment| p.action == "talk_active").unwrap_or(false) {
+            act = match idx % 3 {
+                1 => "present".to_string(),
+                2 => "nod".to_string(),
+                _ => "tilt_curious".to_string(),
+            };
+        }
         segs.push(CueSegment { text: s, emotion: em, action: act, intensity: inten });
     }
     let (em, act, inten) = if let Some(first) = segs.first() {

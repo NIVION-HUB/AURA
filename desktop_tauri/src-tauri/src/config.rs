@@ -15,11 +15,18 @@ pub struct StudioPrefs {
     pub cute_bias: f32,
     #[serde(default = "default_max_tex_size")]
     pub max_tex_size: u32,
+    #[serde(default = "default_blend_dur")]
+    pub blend_duration_sec: f32,
+    #[serde(default)]
+    pub situation_animations: HashMap<String, String>,
+    #[serde(default)]
+    pub saved_custom_poses: HashMap<String, HashMap<String, [f32; 3]>>,
 }
 
 fn default_motion_strength() -> f32 { 0.88 }
 fn default_cute_bias() -> f32 { 0.55 }
 fn default_max_tex_size() -> u32 { 1024 }
+fn default_blend_dur() -> f32 { 0.42 }
 
 impl Default for StudioPrefs {
     fn default() -> Self {
@@ -31,6 +38,9 @@ impl Default for StudioPrefs {
             motion_strength: 0.88,
             cute_bias: 0.55,
             max_tex_size: 1024,
+            blend_duration_sec: 0.42,
+            situation_animations: HashMap::new(),
+            saved_custom_poses: HashMap::new(),
         }
     }
 }
@@ -228,6 +238,9 @@ impl AuraConfig {
             motion_strength: self.get_str("MOTION_STRENGTH", "0.88").parse().unwrap_or(0.88),
             cute_bias: self.get_str("CUTE_BIAS", "0.55").parse().unwrap_or(0.55),
             max_tex_size: self.get_str("AVATAR_MAX_TEX", "1024").parse().unwrap_or(1024).clamp(512, 4096),
+            blend_duration_sec: 0.42,
+            situation_animations: HashMap::new(),
+            saved_custom_poses: HashMap::new(),
         };
         for p in [self.studio_prefs_file(), self.root_dir.join("studio_prefs.json")] {
             if let Ok(raw) = fs::read_to_string(p) {
@@ -239,6 +252,9 @@ impl AuraConfig {
                     prefs.motion_strength = parsed.motion_strength.clamp(0.0, 1.5);
                     prefs.cute_bias = parsed.cute_bias.clamp(0.0, 1.0);
                     prefs.max_tex_size = parsed.max_tex_size.clamp(512, 4096);
+                    prefs.blend_duration_sec = parsed.blend_duration_sec.clamp(0.15, 1.2);
+                    prefs.situation_animations = parsed.situation_animations;
+                    prefs.saved_custom_poses = parsed.saved_custom_poses;
                     break;
                 }
             }

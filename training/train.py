@@ -1,4 +1,4 @@
-"""Colab GPU PyTorch mixed-precision training loop for CausalMotionNet (BEAT2 + ZeroEGGS + MediaPipe)."""
+"""Colab GPU PyTorch mixed-precision training loop for CausalMotionNet v2 (22-bone X/Y/Z + 16-ch face affect)."""
 
 from __future__ import annotations
 
@@ -16,26 +16,32 @@ from .losses import CausalMotionLoss
 
 
 class CoSpeechWindowDataset(Dataset):
-    """Slices sliding 4-second (120-frame @ 30 Hz) aligned audio -> VRM 22-bone windows."""
+    """Slices sliding 4-second (120-frame @ 30 Hz) aligned audio -> VRM 22-bone + 16-ch face windows."""
 
     def __init__(self, npz_paths: List[Path], seq_len: int = 120, stride: int = 30) -> None:
-        self.samples: List[Tuple[np.ndarray, np.ndarray, int]] = []
+        self.samples: List[Tuple[np.ndarray, np.ndarray, np.ndarray, int]] = []
         for p in npz_paths:
             d = np.load(p)
             audio = d["audio"].astype(np.float32)
             bones = d["bones_deg"].astype(np.float32)
+            face = d["face_affect"].astype(np.float32) if "face_affect" in d else np.zeros((len(bones), 16), dtype=np.float32)
             style = int(d["style_id"]) if "style_id" in d else 0
-            n = min(len(audio), len(bones))
+            n = min(len(audio), len(bones), len(face))
             for start in range(0, max(1, n - seq_len + 1), stride):
                 if start + seq_len <= n:
-                    self.samples.append((audio[start : start + seq_len], bones[start : start + seq_len], style))
+                    self.samples.append((
+                        audio[start : start + seq_len],
+                        bones[start : start + seq_len],
+                        face[start : start + seq_len],
+                        style,
+                    ))
 
     def __len__(self) -> int:
         return len(self.samples)
 
     def __getitem__(self, idx: int):
-        a, b, s = self.samples[idx]
-        return torch.from_numpy(a), torch.from_numpy(b), torch.tensor(s, dtype=torch.long)
+        a, b, f, s = self.samples[idx]
+        return torch.from_numpy(a), torch.from_numpy(b), torch.from_numpy(f), torch.tensor(s, dtype=torch.long)
 
 
 def train_model(
@@ -71,12 +77,12 @@ def train_model(
     for ep in range(1, epochs + 1):
         model.train()
         tr_loss = 0.0
-        for audio, bones, style in train_dl:
-            audio, bones, style = audio.to(device), bones.to(device), style.to(device)
+        for audio, bones, face, style in train_dl:
+            audio, bones, face, style = audio.to(device), bones.to(device), face.to(device), style.to(device)
             opt.zero_grad(set_to_none=True)
             with torch.amp.autocast("cuda", enabled=device.type == "cuda"):
-                pred, _micro = model(audio, style)
-                losses = criterion(pred, bones, audio)
+                pred_bones, pred_face = model(audio, style)
+                losses = criterion(pred_bones, bones, audio, pred_face, face)
                 loss = losses["total"]
             scaler.scale(loss).backward()
             scaler.unscale_(opt)
@@ -89,10 +95,10 @@ def train_model(
         model.eval()
         val_loss = 0.0
         with torch.no_grad():
-            for audio, bones, style in val_dl:
-                audio, bones, style = audio.to(device), bones.to(device), style.to(device)
-                pred, _ = model(audio, style)
-                val_loss += float(criterion(pred, bones, audio)["total"].item())
+            for audio, bones, face, style in val_dl:
+                audio, bones, face, style = audio.to(device), bones.to(device), face.to(device), style.to(device)
+                pb, pf = model(audio, style)
+                val_loss += float(criterion(pb, bones, audio, pf, face)["total"].item())
         val_mean = val_loss / max(1, len(val_dl))
         print(f"Epoch {ep:02d}/{epochs} | train={tr_loss / max(1, len(train_dl)):.4f} | val={val_mean:.4f}")
         if val_mean < best_val:
@@ -105,7 +111,7 @@ def train_model(
 if __name__ == "__main__":
     p = argparse.ArgumentParser()
     p.add_argument("--data-dir", type=Path, nargs="+", required=True)
-    p.add_argument("--out-ckpt", type=Path, default=Path("checkpoints/best_causal_motion.pt"))
+    p.add_argument("--out-ckpt", type=Path, default=Path("checkpoints/best_causal_motion_v2.pt"))
     p.add_argument("--epochs", type=int, default=25)
     args = p.parse_args()
     print("Saved best checkpoint:", train_model(args.data_dir, args.out_ckpt, epochs=args.epochs))

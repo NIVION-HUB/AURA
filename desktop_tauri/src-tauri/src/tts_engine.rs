@@ -1,6 +1,6 @@
 use crate::audio_priority::{find_cpal_output, resample_pcm16};
 use crate::emotion_director::{build_cue_timeline, sanitize_spoken_text};
-use crate::protocol::{CueEvent, CueSegment, LipSyncState, WordSpan};
+use crate::protocol::{CueEvent, CueSegment, LipSyncState, VisemeSpan, WordSpan};
 use cpal::traits::{DeviceTrait, StreamTrait};
 use futures_util::{SinkExt, StreamExt};
 use rustfft::{num_complex::Complex, FftPlanner};
@@ -22,7 +22,7 @@ use tokio_tungstenite::tungstenite::Message as WsMessage;
 use uuid::Uuid;
 
 #[allow(dead_code)]
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct SpectralFrame {
     pub t_sec: f32,
     pub amp: f32,
@@ -32,7 +32,29 @@ pub struct SpectralFrame {
     pub ee: f32,
     pub oh: f32,
     pub flux: f32,
-    pub brightness: f32,
+    pub d_rms: f32,
+    pub f0_norm: f32,
+    pub bands20: [f32; 20],
+    pub word_onset: bool,
+}
+
+impl Default for SpectralFrame {
+    fn default() -> Self {
+        Self {
+            t_sec: 0.0,
+            amp: 0.0,
+            aa: 0.0,
+            ih: 0.0,
+            ou: 0.0,
+            ee: 0.0,
+            oh: 0.0,
+            flux: 0.0,
+            d_rms: 0.0,
+            f0_norm: 0.0,
+            bands20: [0.0; 20],
+            word_onset: false,
+        }
+    }
 }
 
 #[allow(dead_code)]
@@ -42,10 +64,39 @@ pub struct SynthResult {
     pub sample_rate: u32,
     pub duration_sec: f32,
     pub word_spans: Vec<WordSpan>,
+    pub viseme_spans: Vec<VisemeSpan>,
     pub spectral: Vec<SpectralFrame>,
     pub cues: Vec<CueEvent>,
     pub backend_used: String,
     pub reply_text: String,
+}
+
+/// Map Win32 SAPI native Viseme ID (0..21) into VRM 5-vowel mouth weights (aa, ih, ou, ee, oh).
+pub fn sapi_viseme_to_vowels(viseme_id: u32) -> (f32, f32, f32, f32, f32) {
+    match viseme_id {
+        0 | 21 => (0.0, 0.0, 0.0, 0.0, 0.0), // silence / p,b,m closure
+        1 => (0.72, 0.10, 0.0, 0.12, 0.04),
+        2 => (0.94, 0.04, 0.0, 0.08, 0.14),
+        3 => (0.25, 0.0, 0.18, 0.0, 0.86),
+        4 => (0.20, 0.15, 0.0, 0.82, 0.0),
+        5 => (0.14, 0.05, 0.40, 0.05, 0.34),
+        6 => (0.04, 0.88, 0.0, 0.32, 0.0),
+        7 => (0.04, 0.0, 0.92, 0.0, 0.22),
+        8 => (0.12, 0.0, 0.30, 0.0, 0.90),
+        9 => (0.64, 0.0, 0.56, 0.0, 0.20),
+        10 => (0.12, 0.46, 0.10, 0.10, 0.62),
+        11 => (0.78, 0.42, 0.0, 0.14, 0.0),
+        12 => (0.26, 0.12, 0.08, 0.22, 0.08),
+        13 => (0.10, 0.08, 0.48, 0.06, 0.28),
+        14 => (0.22, 0.42, 0.04, 0.20, 0.04),
+        15 => (0.04, 0.55, 0.04, 0.35, 0.04),
+        16 => (0.06, 0.48, 0.28, 0.16, 0.08),
+        17 => (0.08, 0.35, 0.04, 0.26, 0.04),
+        18 => (0.06, 0.30, 0.12, 0.18, 0.04),
+        19 => (0.14, 0.34, 0.04, 0.24, 0.04),
+        20 => (0.25, 0.14, 0.12, 0.12, 0.22),
+        _ => (0.20, 0.16, 0.08, 0.16, 0.08),
+    }
 }
 
 /// Phonetic rule mapper producing VRM 5-vowel blendshape weights (aa, ih, ou, ee, oh) + label.
@@ -101,7 +152,7 @@ pub fn word_to_visemes(word: &str) -> Vec<(f32, f32, f32, f32, f32, &'static str
             seq.push((0.25, 0.0, 0.22, 0.0, 0.90, "O"));
             i += 1;
         } else if matches!(ch, 'm' | 'b' | 'p') {
-            seq.push((0.02, 0.02, 0.04, 0.02, 0.02, "M/B/P"));
+            seq.push((0.0, 0.0, 0.02, 0.0, 0.0, "M/B/P"));
             i += 1;
         } else if matches!(ch, 'f' | 'v') {
             seq.push((0.06, 0.28, 0.08, 0.14, 0.04, "F/V"));
@@ -120,7 +171,7 @@ pub fn word_to_visemes(word: &str) -> Vec<(f32, f32, f32, f32, f32, &'static str
     seq
 }
 
-/// Extract 20 ms hop FFT band energies normalized cleanly for responsive mouth formants.
+/// Extract 20 ms hop FFT band energies + 20 log-mel bands + F0 pitch proxy matching CausalMotionNet.
 pub fn compute_spectral_timeline(pcm16: &[i16], sample_rate: u32) -> Vec<SpectralFrame> {
     if pcm16.is_empty() || sample_rate == 0 {
         return Vec::new();
@@ -138,8 +189,17 @@ pub fn compute_spectral_timeline(pcm16: &[i16], sample_rate: u32) -> Vec<Spectra
         })
         .collect();
 
+    // 22 log-spaced filter edges matching extract_audio_features_27d (120..7600 Hz)
+    let f_min = 120.0f32;
+    let f_max = (sample_rate as f32 * 0.48).min(7600.0).max(400.0);
+    let ratio = (f_max / f_min).powf(1.0 / 21.0);
+    let mut edges = [0.0f32; 22];
+    for (k, e) in edges.iter_mut().enumerate() {
+        *e = f_min * ratio.powi(k as i32);
+    }
+
     let mut raw_rms: Vec<f32> = Vec::new();
-    let mut raw_bands: Vec<(f32, f32, f32, f32, f32)> = Vec::new();
+    let mut raw_meta: Vec<(f32, f32, f32, f32, f32, f32, [f32; 20])> = Vec::new();
     let mut prev_energy = 0.0f32;
 
     let mut pos = 0usize;
@@ -163,15 +223,30 @@ pub fn compute_spectral_timeline(pcm16: &[i16], sample_rate: u32) -> Vec<Spectra
         }
         fft.process(&mut buf);
 
-        let mut b_low = 0.0f32; // 160..540 Hz (O/U)
-        let mut b_midl = 0.0f32; // 540..1150 Hz (A)
-        let mut b_midh = 0.0f32; // 1150..2600 Hz (E/I)
-        let mut b_high = 0.0f32; // 2600..5400 Hz (I/sibilant)
+        let mut b_low = 0.0f32;
+        let mut b_midl = 0.0f32;
+        let mut b_midh = 0.0f32;
+        let mut b_high = 0.0f32;
         let mut total_e = 1e-6f32;
+        let mut voiced_num = 0.0f32;
+        let mut voiced_den = 1e-6f32;
+
+        let mut band_acc = [0.0f32; 20];
+        let mut band_cnt = [0usize; 20];
 
         for (bin, c) in buf.iter().enumerate().take(fft_len / 2).skip(1) {
             let hz = bin as f32 * bin_hz;
             let mag = (c.re * c.re + c.im * c.im).sqrt();
+            if (85.0..=420.0).contains(&hz) {
+                voiced_num += hz * mag;
+                voiced_den += mag;
+            }
+            for b in 0..20 {
+                if hz >= edges[b] && hz <= edges[b + 2] {
+                    band_acc[b] += mag;
+                    band_cnt[b] += 1;
+                }
+            }
             if hz < 160.0 || hz > 5400.0 {
                 continue;
             }
@@ -187,9 +262,20 @@ pub fn compute_spectral_timeline(pcm16: &[i16], sample_rate: u32) -> Vec<Spectra
             }
         }
 
+        let f0_norm = if voiced_den > 1e-4 {
+            ((voiced_num / voiced_den - 85.0) / 335.0).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let mut bands20 = [0.0f32; 20];
+        for b in 0..20 {
+            let mean = if band_cnt[b] > 0 { band_acc[b] / band_cnt[b] as f32 } else { 0.0 };
+            bands20[b] = ((1.0 + mean * 4.0).ln() * 0.25).clamp(0.0, 1.5);
+        }
+
         let flux = ((total_e - prev_energy).max(0.0) / total_e.max(0.01)).clamp(0.0, 1.0);
         prev_energy = total_e;
-        raw_bands.push((b_low / total_e, b_midl / total_e, b_midh / total_e, b_high / total_e, flux));
+        raw_meta.push((b_low / total_e, b_midl / total_e, b_midh / total_e, b_high / total_e, flux, f0_norm, bands20));
         pos += hop;
     }
 
@@ -204,14 +290,16 @@ pub fn compute_spectral_timeline(pcm16: &[i16], sample_rate: u32) -> Vec<Spectra
 
     let step_sec = hop as f32 / sample_rate as f32;
     let mut frames = Vec::with_capacity(raw_rms.len());
-    for (i, (&rms, &(r_low, r_midl, r_midh, r_high, flux))) in raw_rms.iter().zip(raw_bands.iter()).enumerate() {
+    let mut prev_amp = 0.0f32;
+    for (i, (&rms, &(r_low, r_midl, r_midh, r_high, flux, f0_norm, bands20))) in raw_rms.iter().zip(raw_meta.iter()).enumerate() {
         let amp = (rms / peak_ref).clamp(0.0, 1.0).powf(0.78);
+        let d_rms = ((amp - prev_amp) * 4.0).clamp(-1.0, 1.0);
+        prev_amp = amp;
         let aa = (r_midl * 2.1 + r_low * 0.35).clamp(0.0, 1.0) * amp;
         let oh = (r_low * 1.85 + r_midl * 0.25).clamp(0.0, 1.0) * amp;
         let ou = (r_low * 1.55).clamp(0.0, 1.0) * amp;
         let ee = (r_midh * 2.0 + r_high * 0.55).clamp(0.0, 1.0) * amp;
         let ih = (r_high * 1.9 + r_midh * 0.85).clamp(0.0, 1.0) * amp;
-        let brightness = (r_midh + r_high).clamp(0.0, 1.0);
         frames.push(SpectralFrame {
             t_sec: i as f32 * step_sec,
             amp,
@@ -221,7 +309,10 @@ pub fn compute_spectral_timeline(pcm16: &[i16], sample_rate: u32) -> Vec<Spectra
             ee,
             oh,
             flux,
-            brightness,
+            d_rms,
+            f0_norm,
+            bands20,
+            word_onset: false,
         });
     }
     frames
@@ -258,10 +349,12 @@ pub fn generate_proportional_word_spans(text: &str, duration_sec: f32) -> Vec<Wo
     for (w, wt) in words.iter().zip(weights.iter()) {
         let span_ms = dur_ms * (wt / total_w);
         let end_ms = (cursor_ms + span_ms).min(dur_ms);
+        let stressed = w.len() >= 5 || w.ends_with(['!', '?']);
         out.push(WordSpan {
             start_ms: cursor_ms.round() as u64,
             end_ms: end_ms.round() as u64,
             word: (*w).to_string(),
+            stressed,
         });
         cursor_ms = end_ms;
     }
@@ -270,18 +363,22 @@ pub fn generate_proportional_word_spans(text: &str, duration_sec: f32) -> Vec<Wo
 
 pub struct LipSyncEvaluator {
     word_spans: Vec<WordSpan>,
+    viseme_spans: Vec<VisemeSpan>,
     spectral: Vec<SpectralFrame>,
     cues: Vec<CueEvent>,
     smooth: [f32; 6], // amp, aa, ih, ou, ee, oh
+    last_word_idx: usize,
 }
 
 impl LipSyncEvaluator {
     pub fn from_synth(synth: &SynthResult) -> Self {
         Self {
             word_spans: synth.word_spans.clone(),
+            viseme_spans: synth.viseme_spans.clone(),
             spectral: synth.spectral.clone(),
             cues: synth.cues.clone(),
             smooth: [0.0; 6],
+            last_word_idx: usize::MAX,
         }
     }
 
@@ -302,15 +399,20 @@ impl LipSyncEvaluator {
                     ee: amp * 0.42,
                     oh: amp * 0.38,
                     flux: if i > 0 { (amp - envelope[i - 1]).max(0.0) } else { 0.0 },
-                    brightness: 0.45,
+                    d_rms: if i > 0 { ((amp - envelope[i - 1]) * 4.0).clamp(-1.0, 1.0) } else { 0.0 },
+                    f0_norm: 0.45 * amp,
+                    bands20: [amp * 0.35; 20],
+                    word_onset: false,
                 }
             })
             .collect();
         Self {
             word_spans,
+            viseme_spans: Vec::new(),
             spectral,
             cues,
             smooth: [0.0; 6],
+            last_word_idx: usize::MAX,
         }
     }
 
@@ -343,36 +445,55 @@ impl LipSyncEvaluator {
             return (st, SpectralFrame::default());
         }
 
-        // Look ahead +30 ms on phonetic shapes for realistic pre-articulation
+        // Look ahead +30 ms on phonetic/SAPI viseme shapes for crisp pre-articulation
         let look_ms = ((elapsed_sec + 0.030).max(0.0) * 1000.0) as u64;
         let spec_idx = if self.spectral.is_empty() {
             0
         } else {
             ((elapsed_sec.max(0.0) / 0.020) as usize).min(self.spectral.len() - 1)
         };
-        let sp = self.spectral.get(spec_idx).cloned().unwrap_or_default();
+        let mut sp = self.spectral.get(spec_idx).cloned().unwrap_or_default();
 
         let mut target = [sp.amp, sp.aa, sp.ih, sp.ou, sp.ee, sp.oh];
         let mut word_now = String::new();
         let mut ph_now = String::new();
 
-        if let Some(ws) = self
+        // Check exact native SAPI viseme span first if available
+        let sapi_v = self
+            .viseme_spans
+            .iter()
+            .find(|v| look_ms >= v.start_ms && look_ms <= v.end_ms + 25)
+            .map(|v| sapi_viseme_to_vowels(v.viseme_id));
+
+        if let Some((w_idx, ws)) = self
             .word_spans
             .iter()
-            .find(|w| look_ms >= w.start_ms && look_ms <= w.end_ms + 35)
+            .enumerate()
+            .find(|(_, w)| look_ms >= w.start_ms && look_ms <= w.end_ms + 35)
         {
+            if w_idx != self.last_word_idx {
+                self.last_word_idx = w_idx;
+                sp.word_onset = true;
+            }
             word_now = ws.word.clone();
             let visemes = word_to_visemes(&ws.word);
             let span = (ws.end_ms.saturating_sub(ws.start_ms)).max(25) as f32;
             let frac = ((look_ms.saturating_sub(ws.start_ms)) as f32 / span).clamp(0.0, 0.999);
             let v_idx = ((frac * (visemes.len() as f32)) as usize).min(visemes.len() - 1);
-            let (vaa, vih, vou, vee, voh, label) = visemes[v_idx];
+            let (mut vaa, mut vih, mut vou, mut vee, mut voh, label) = visemes[v_idx];
             ph_now = label.to_string();
 
-            // Drive viseme opening cleanly with envelope when available, keeping non-zero floor during word boundaries
+            if let Some((saa, sih, sou, see, soh)) = sapi_v {
+                vaa = saa * 0.65 + vaa * 0.35;
+                vih = sih * 0.65 + vih * 0.35;
+                vou = sou * 0.65 + vou * 0.35;
+                vee = see * 0.65 + vee * 0.35;
+                voh = soh * 0.65 + voh * 0.35;
+            }
+
             let env = if self.spectral.is_empty() { 0.72 } else { sp.amp.max(0.18) };
-            let p_weight = 0.64f32;
-            let s_weight = 0.36f32;
+            let p_weight = 0.66f32;
+            let s_weight = 0.34f32;
             target[0] = env;
             target[1] = vaa * env * p_weight + sp.aa * s_weight;
             target[2] = vih * env * p_weight + sp.ih * s_weight;
@@ -381,9 +502,8 @@ impl LipSyncEvaluator {
             target[5] = voh * env * p_weight + sp.oh * s_weight;
         }
 
-        // Fast attack (0.55), slightly gentler release (0.34)
         for i in 0..6 {
-            let alpha = if target[i] > self.smooth[i] { 0.58 } else { 0.34 };
+            let alpha = if target[i] > self.smooth[i] { 0.60 } else { 0.36 };
             self.smooth[i] = self.smooth[i] * (1.0 - alpha) + target[i] * alpha;
         }
 
@@ -508,11 +628,11 @@ fn decode_mp3_to_pcm16(mp3_bytes: &[u8]) -> Result<(Vec<i16>, u32), String> {
     Ok((pcm, sample_rate))
 }
 
-async fn synthesize_edge_online(text: &str, voice: &str, rate: i32) -> Result<(Vec<i16>, u32, Vec<WordSpan>), String> {
+async fn synthesize_edge_online(text: &str, voice: &str, rate: i32) -> Result<(Vec<i16>, u32, Vec<WordSpan>, Vec<VisemeSpan>), String> {
     let gec = compute_edge_sec_ms_gec();
     let conn_id = Uuid::new_v4().simple().to_string();
     let url = format!(
-        "wss://speech.platform.bing.com/consumer/speech/synthesize/readaloud/edge/v1?TrustedClientToken=6A5AA1D4EAFF4E9FB37E23D68491D6F4&Sec-MS-GEC={gec}&Sec-MS-GEC-Version=1-130.0.2849.68&ConnectionId={conn_id}"
+        "wss://speech.platform.bing.com/consumer/speech/synthesize/readaloud/edge/v1?TrustedClientToken=6A5AA1D4EAFF4E9FB37E23D68491D6F4&Sec-MS-GEC={gec}&Sec-MS-GEC-Version=1-131.0.2903.51&ConnectionId={conn_id}"
     );
     let mut req = url.into_client_request().map_err(|e| format!("Edge URL invalid: {e}"))?;
     let hdr = req.headers_mut();
@@ -521,13 +641,13 @@ async fn synthesize_edge_online(text: &str, voice: &str, rate: i32) -> Result<(V
     hdr.insert("Origin", "chrome-extension://jdiccldimpdaibmpdkjnbmckianbfold".parse().unwrap());
     hdr.insert(
         "User-Agent",
-        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36 Edg/130.0.0.0"
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36 Edg/131.0.2903.51"
             .parse()
             .unwrap(),
     );
 
     let (mut ws, _) = tokio::time::timeout(
-        std::time::Duration::from_secs(8),
+        std::time::Duration::from_secs(6),
         tokio_tungstenite::connect_async(req),
     )
     .await
@@ -560,7 +680,7 @@ async fn synthesize_edge_online(text: &str, voice: &str, rate: i32) -> Result<(V
 
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(18);
     while tokio::time::Instant::now() < deadline {
-        let next = tokio::time::timeout(std::time::Duration::from_secs(6), ws.next()).await;
+        let next = tokio::time::timeout(std::time::Duration::from_secs(5), ws.next()).await;
         let msg = match next {
             Ok(Some(Ok(m))) => m,
             _ => break,
@@ -598,6 +718,7 @@ async fn synthesize_edge_online(text: &str, voice: &str, rate: i32) -> Result<(V
                                                 start_ms,
                                                 end_ms: start_ms + dur_ms,
                                                 word: w.to_string(),
+                                                stressed: w.len() >= 5 || w.ends_with(['!', '?']),
                                             });
                                         }
                                     }
@@ -616,16 +737,17 @@ async fn synthesize_edge_online(text: &str, voice: &str, rate: i32) -> Result<(V
         return Err("Edge-TTS returned empty audio.".to_string());
     }
     let (pcm16, sample_rate) = decode_mp3_to_pcm16(&mp3_bytes)?;
-    Ok((pcm16, sample_rate, word_spans))
+    Ok((pcm16, sample_rate, word_spans, Vec::new()))
 }
 
 #[cfg(windows)]
-fn synthesize_sapi_offline_blocking(text: &str, rate: i32) -> Result<(Vec<i16>, u32, Vec<WordSpan>), String> {
+fn synthesize_sapi_offline_blocking(text: &str, rate: i32) -> Result<(Vec<i16>, u32, Vec<WordSpan>, Vec<VisemeSpan>), String> {
     use windows::core::{Interface, GUID, HSTRING, PCWSTR};
     use windows::Win32::Foundation::HGLOBAL;
     use windows::Win32::Media::Audio::{WAVEFORMATEX, WAVE_FORMAT_PCM};
     use windows::Win32::Media::Speech::{
-        ISpStream, ISpVoice, SpStream, SpVoice, SPF_DEFAULT,
+        ISpEventSource, ISpStream, ISpVoice, SpStream, SpVoice, SPEVENT, SPEI_VISEME,
+        SPEI_WORD_BOUNDARY, SPF_DEFAULT,
     };
     use windows::Win32::System::Com::StructuredStorage::CreateStreamOnHGlobal;
     use windows::Win32::System::Com::{
@@ -654,6 +776,7 @@ fn synthesize_sapi_offline_blocking(text: &str, rate: i32) -> Result<(Vec<i16>, 
             .map_err(|e| format!("CreateStreamOnHGlobal failed: {e}"))?;
 
         let sample_rate = 22050u32;
+        let bytes_per_sec = (sample_rate * 2) as u64;
         let wfx = WAVEFORMATEX {
             wFormatTag: WAVE_FORMAT_PCM as u16,
             nChannels: 1,
@@ -668,6 +791,14 @@ fn synthesize_sapi_offline_blocking(text: &str, rate: i32) -> Result<(Vec<i16>, 
             .SetBaseStream(&mem_stream, &fmt_guid, &wfx)
             .map_err(|e| format!("ISpStream::SetBaseStream failed: {e}"))?;
 
+        // Subscribe to Win32 SAPI native word boundaries & visemes (with SPFEI_FLAGCHECK bits 30 & 33)
+        let evt_source_opt = voice.cast::<ISpEventSource>().ok();
+        if let Some(ref src) = evt_source_opt {
+            const SPFEI_FLAGCHECK: u64 = (1u64 << 30) | (1u64 << 33);
+            let mask = (1u64 << SPEI_WORD_BOUNDARY.0 as u64) | (1u64 << SPEI_VISEME.0 as u64) | SPFEI_FLAGCHECK;
+            let _ = src.SetInterest(mask, mask);
+        }
+
         let unk = sp_stream
             .cast::<windows::core::IUnknown>()
             .map_err(|e| format!("Cast IUnknown failed: {e}"))?;
@@ -677,11 +808,47 @@ fn synthesize_sapi_offline_blocking(text: &str, rate: i32) -> Result<(Vec<i16>, 
         let _ = voice.SetRate((rate * 2).clamp(-10, 10));
 
         let wide = HSTRING::from(text);
+        let wide_units: Vec<u16> = text.encode_utf16().collect();
         voice
             .Speak(PCWSTR(wide.as_ptr()), SPF_DEFAULT.0 as u32, None)
             .map_err(|e| format!("ISpVoice::Speak failed: {e}"))?;
         let _ = voice.WaitUntilDone(25_000);
         let _ = voice.SetOutput(None, false);
+
+        // Drain exact sample-accurate SAPI WordBoundary & Viseme events
+        let mut word_spans = Vec::<WordSpan>::new();
+        let mut raw_visemes = Vec::<(u64, u32, u64)>::new();
+        if let Some(ref src) = evt_source_opt {
+            let mut buf = vec![SPEVENT::default(); 256];
+            loop {
+                let mut fetched = 0u32;
+                if src.GetEvents(buf.len() as u32, buf.as_mut_ptr(), &mut fetched).is_err() || fetched == 0 {
+                    break;
+                }
+                for ev in &buf[..fetched as usize] {
+                    let ms = ev.ullAudioStreamOffset.saturating_mul(1000) / bytes_per_sec.max(1);
+                    let ev_id = (ev._bitfield & 0xFFFF) as i32;
+                    if ev_id == SPEI_WORD_BOUNDARY.0 {
+                        let off = ev.lParam.0 as usize;
+                        let len = ev.wParam.0 as usize;
+                        let w_str = if off < wide_units.len() {
+                            let end = (off + len).min(wide_units.len());
+                            String::from_utf16_lossy(&wide_units[off..end]).trim().to_string()
+                        } else {
+                            String::new()
+                        };
+                        if !w_str.is_empty() {
+                            let stressed = w_str.len() >= 5 || w_str.ends_with(['!', '?']);
+                            word_spans.push(WordSpan { start_ms: ms, end_ms: ms + 120, word: w_str, stressed });
+                        }
+                    } else if ev_id == SPEI_VISEME.0 {
+                        let vis_id = (ev.lParam.0 & 0xFFFF) as u32;
+                        let dur_ms = ((ev.wParam.0 >> 16) as u64).clamp(35, 320);
+                        raw_visemes.push((ms, vis_id, dur_ms));
+                    }
+                }
+            }
+        }
 
         mem_stream
             .Seek(0, STREAM_SEEK_SET, None)
@@ -709,14 +876,31 @@ fn synthesize_sapi_offline_blocking(text: &str, rate: i32) -> Result<(Vec<i16>, 
         if pcm16.is_empty() {
             return Err("SAPI output contained 0 samples.".to_string());
         }
-        let dur_sec = pcm16.len() as f32 / sample_rate as f32;
-        let spans = generate_proportional_word_spans(text, dur_sec);
-        Ok((pcm16, sample_rate, spans))
+
+        let dur_ms = ((pcm16.len() as u64) * 1000 / sample_rate as u64).max(50);
+        for i in 0..word_spans.len() {
+            let next_start = word_spans.get(i + 1).map(|w| w.start_ms).unwrap_or(dur_ms);
+            word_spans[i].end_ms = next_start.max(word_spans[i].start_ms + 40);
+        }
+        if word_spans.is_empty() {
+            word_spans = generate_proportional_word_spans(text, dur_ms as f32 / 1000.0);
+        }
+
+        let mut viseme_spans = Vec::with_capacity(raw_visemes.len());
+        for (i, &(start_ms, vis_id, dur_hint)) in raw_visemes.iter().enumerate() {
+            let next_start = raw_visemes.get(i + 1).map(|v| v.0).unwrap_or(start_ms + dur_hint);
+            viseme_spans.push(VisemeSpan {
+                start_ms,
+                end_ms: next_start.max(start_ms + 25),
+                viseme_id: vis_id,
+            });
+        }
+        Ok((pcm16, sample_rate, word_spans, viseme_spans))
     }
 }
 
 #[cfg(not(windows))]
-fn synthesize_sapi_offline_blocking(_text: &str, _rate: i32) -> Result<(Vec<i16>, u32, Vec<WordSpan>), String> {
+fn synthesize_sapi_offline_blocking(_text: &str, _rate: i32) -> Result<(Vec<i16>, u32, Vec<WordSpan>, Vec<VisemeSpan>), String> {
     Err("SAPI TTS is only available on Windows.".to_string())
 }
 
@@ -733,7 +917,7 @@ pub async fn synthesize_speech(
     }
 
     let mut used = "sapi".to_string();
-    let (pcm16, sample_rate, mut word_spans) = if backend.eq_ignore_ascii_case("edge") {
+    let (pcm16, sample_rate, mut word_spans, viseme_spans) = if backend.eq_ignore_ascii_case("edge") {
         match synthesize_edge_online(&clean, voice, rate).await {
             Ok(res) => {
                 used = "edge".to_string();
@@ -766,6 +950,7 @@ pub async fn synthesize_speech(
         sample_rate,
         duration_sec,
         word_spans,
+        viseme_spans,
         spectral,
         cues,
         backend_used: used,
@@ -945,6 +1130,10 @@ mod tests {
         assert!(!vis.is_empty());
         assert!(vis[0].0 > 0.5, "Expected open 'A' viseme first");
 
+        assert_eq!(sapi_viseme_to_vowels(21), (0.0, 0.0, 0.0, 0.0, 0.0));
+        assert!(sapi_viseme_to_vowels(2).0 > 0.9);
+        assert!(sapi_viseme_to_vowels(8).4 > 0.8);
+
         let sr = 16000u32;
         let samples: Vec<i16> = (0..8000)
             .map(|i| ((i as f32 * 2.0 * std::f32::consts::PI * 440.0 / sr as f32).sin() * 12000.0) as i16)
@@ -952,9 +1141,21 @@ mod tests {
         let spec = compute_spectral_timeline(&samples, sr);
         assert!(spec.len() >= 20);
         assert!(spec.iter().any(|f| f.amp > 0.4));
+        assert!(spec.iter().all(|f| f.bands20.iter().all(|v| v.is_finite())));
 
         let spans = generate_proportional_word_spans("Hello Akira", 1.2);
         assert_eq!(spans.len(), 2);
         assert!(spans[1].end_ms <= 1205);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn test_sapi_native_word_boundaries() {
+        let res = synthesize_sapi_offline_blocking("Hello Bikash, welcome back.", 1);
+        if let Ok((pcm, sr, words, visemes)) = res {
+            assert!(pcm.len() > 2000 && sr == 22050);
+            assert!(words.len() >= 3);
+            assert!(!visemes.is_empty(), "Expected native Win32 SAPI viseme events");
+        }
     }
 }
