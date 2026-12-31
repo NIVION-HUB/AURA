@@ -1,14 +1,20 @@
+
 use crate::audio_priority::{find_cpal_output, resample_pcm16};
-use crate::emotion_director::{build_cue_timeline, sanitize_spoken_text};
+use crate::config::VoiceStudioPrefs;
+use crate::emotion_director::{build_cue_timeline, classify_text_cue, sanitize_spoken_text};
 use crate::protocol::{CueEvent, CueSegment, LipSyncState, VisemeSpan, WordSpan};
+use base64::{engine::general_purpose::STANDARD, Engine as _};
 use cpal::traits::{DeviceTrait, StreamTrait};
 use futures_util::{SinkExt, StreamExt};
 use rustfft::{num_complex::Complex, FftPlanner};
-use serde_json::Value;
+use serde::Serialize;
+use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::io::Cursor;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::io::{BufRead, BufReader, Cursor, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use symphonia::core::audio::{AudioBufferRef, Signal};
 use symphonia::core::codecs::DecoderOptions;
@@ -107,6 +113,10 @@ pub fn word_to_visemes(word: &str) -> Vec<(f32, f32, f32, f32, f32, &'static str
         .map(|c| c.to_ascii_lowercase())
         .collect();
     if clean.is_empty() {
+        let deva_seq = hindi_word_to_visemes(word);
+        if !deva_seq.is_empty() {
+            return deva_seq;
+        }
         return vec![(0.08, 0.0, 0.0, 0.0, 0.0, "rest")];
     }
 
@@ -628,7 +638,12 @@ fn decode_mp3_to_pcm16(mp3_bytes: &[u8]) -> Result<(Vec<i16>, u32), String> {
     Ok((pcm, sample_rate))
 }
 
-async fn synthesize_edge_online(text: &str, voice: &str, rate: i32) -> Result<(Vec<i16>, u32, Vec<WordSpan>, Vec<VisemeSpan>), String> {
+async fn synthesize_edge_online_prosody(
+    text: &str,
+    voice: &str,
+    rate: i32,
+    pitch_pct: i32,
+) -> Result<(Vec<i16>, u32, Vec<WordSpan>, Vec<VisemeSpan>), String> {
     let gec = compute_edge_sec_ms_gec();
     let conn_id = Uuid::new_v4().simple().to_string();
     let url = format!(
@@ -662,13 +677,25 @@ async fn synthesize_edge_online(text: &str, voice: &str, rate: i32) -> Result<(V
 
     let pct = (rate * 8).clamp(-45, 70);
     let rate_str = if pct >= 0 { format!("+{pct}%") } else { format!("{pct}%") };
+    let pitch_clamped = pitch_pct.clamp(-30, 35);
+    let pitch_str = if pitch_clamped >= 0 {
+        format!("+{pitch_clamped}%")
+    } else {
+        format!("{pitch_clamped}%")
+    };
+    let xml_lang = if voice.starts_with("hi-IN") {
+        "hi-IN"
+    } else if voice.starts_with("en-GB") {
+        "en-GB"
+    } else {
+        "en-US"
+    };
     let req_id = Uuid::new_v4().simple().to_string();
     let ssml = format!(
         "X-RequestId:{req_id}\r\nContent-Type:application/ssml+xml\r\nPath:ssml\r\n\r\n\
-         <speak version='1.0' xmlns='http://www.w3.org/2001/10/synthesis' xml:lang='en-US'>\
-         <voice name='{}'><prosody pitch='+0Hz' rate='{}'>{}</prosody></voice></speak>",
+         <speak version='1.0' xmlns='http://www.w3.org/2001/10/synthesis' xml:lang='{xml_lang}'>\
+         <voice name='{}'><prosody pitch='{pitch_str}' rate='{rate_str}'>{}</prosody></voice></speak>",
         escape_xml(voice),
-        rate_str,
         escape_xml(text)
     );
     ws.send(WsMessage::Text(ssml.into()))
@@ -741,7 +768,18 @@ async fn synthesize_edge_online(text: &str, voice: &str, rate: i32) -> Result<(V
 }
 
 #[cfg(windows)]
+#[allow(dead_code)]
 fn synthesize_sapi_offline_blocking(text: &str, rate: i32) -> Result<(Vec<i16>, u32, Vec<WordSpan>, Vec<VisemeSpan>), String> {
+    synthesize_sapi_offline_with_prefs(text, rate, true, 0)
+}
+
+#[cfg(windows)]
+fn synthesize_sapi_offline_with_prefs(
+    text: &str,
+    rate: i32,
+    prefer_female: bool,
+    pitch_steps: i32,
+) -> Result<(Vec<i16>, u32, Vec<WordSpan>, Vec<VisemeSpan>), String> {
     use windows::core::{Interface, GUID, HSTRING, PCWSTR};
     use windows::Win32::Foundation::HGLOBAL;
     use windows::Win32::Media::Audio::{WAVEFORMATEX, WAVE_FORMAT_PCM};
@@ -807,11 +845,22 @@ fn synthesize_sapi_offline_blocking(text: &str, rate: i32) -> Result<(Vec<i16>, 
             .map_err(|e| format!("ISpVoice::SetOutput failed: {e}"))?;
         let _ = voice.SetRate((rate * 2).clamp(-10, 10));
 
-        let wide = HSTRING::from(text);
-        let wide_units: Vec<u16> = text.encode_utf16().collect();
-        voice
-            .Speak(PCWSTR(wide.as_ptr()), SPF_DEFAULT.0 as u32, None)
-            .map_err(|e| format!("ISpVoice::Speak failed: {e}"))?;
+        let gender = if prefer_female { "Female" } else { "Male" };
+        let p_step = pitch_steps.clamp(-8, 8);
+        let xml_payload = format!(
+            "<speak version='1.0' xml:lang='en-US'><voice required='Gender={gender}'><pitch absmiddle='{p_step}'>{}</pitch></voice></speak>",
+            escape_xml(text)
+        );
+        let wide_xml = HSTRING::from(xml_payload.as_str());
+        let wide_units: Vec<u16> = if voice.Speak(PCWSTR(wide_xml.as_ptr()), (SPF_DEFAULT.0 | 8) as u32, None).is_ok() {
+            xml_payload.encode_utf16().collect()
+        } else {
+            let wide_plain = HSTRING::from(text);
+            voice
+                .Speak(PCWSTR(wide_plain.as_ptr()), SPF_DEFAULT.0 as u32, None)
+                .map_err(|e| format!("ISpVoice::Speak failed: {e}"))?;
+            text.encode_utf16().collect()
+        };
         let _ = voice.WaitUntilDone(25_000);
         let _ = voice.SetOutput(None, false);
 
@@ -833,7 +882,9 @@ fn synthesize_sapi_offline_blocking(text: &str, rate: i32) -> Result<(Vec<i16>, 
                         let len = ev.wParam.0 as usize;
                         let w_str = if off < wide_units.len() {
                             let end = (off + len).min(wide_units.len());
-                            String::from_utf16_lossy(&wide_units[off..end]).trim().to_string()
+                            String::from_utf16_lossy(&wide_units[off..end])
+                                .trim_matches(|c: char| c == '<' || c == '>' || c.is_whitespace())
+                                .to_string()
                         } else {
                             String::new()
                         };
@@ -904,6 +955,867 @@ fn synthesize_sapi_offline_blocking(_text: &str, _rate: i32) -> Result<(Vec<i16>
     Err("SAPI TTS is only available on Windows.".to_string())
 }
 
+#[cfg(not(windows))]
+fn synthesize_sapi_offline_with_prefs(
+    _text: &str,
+    _rate: i32,
+    _prefer_female: bool,
+    _pitch_steps: i32,
+) -> Result<(Vec<i16>, u32, Vec<WordSpan>, Vec<VisemeSpan>), String> {
+    Err("SAPI TTS is only available on Windows.".to_string())
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TtsStatusInfo {
+    pub active_engine: String,
+    pub rss_mb: f32,
+    pub worker_running: bool,
+    pub has_kokoro: bool,
+    pub has_piper_hi: bool,
+    pub models_dir: String,
+    pub python_available: bool,
+    pub last_backend: String,
+}
+
+impl Default for TtsStatusInfo {
+    fn default() -> Self {
+        Self {
+            active_engine: "unloaded".to_string(),
+            rss_mb: 0.0,
+            worker_running: false,
+            has_kokoro: false,
+            has_piper_hi: false,
+            models_dir: String::new(),
+            python_available: false,
+            last_backend: "offline_neural".to_string(),
+        }
+    }
+}
+
+struct WorkerIo {
+    stdin: ChildStdin,
+    stdout: BufReader<ChildStdout>,
+}
+
+static WORKER_IO: OnceLock<Mutex<Option<WorkerIo>>> = OnceLock::new();
+static WORKER_CHILD: OnceLock<Mutex<Option<Child>>> = OnceLock::new();
+static WORKER_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+static TTS_STATUS_CACHE: OnceLock<Mutex<TtsStatusInfo>> = OnceLock::new();
+
+fn worker_io_lock() -> &'static Mutex<Option<WorkerIo>> {
+    WORKER_IO.get_or_init(|| Mutex::new(None))
+}
+
+fn worker_child_lock() -> &'static Mutex<Option<Child>> {
+    WORKER_CHILD.get_or_init(|| Mutex::new(None))
+}
+
+fn tts_status_lock() -> &'static Mutex<TtsStatusInfo> {
+    TTS_STATUS_CACHE.get_or_init(|| Mutex::new(TtsStatusInfo::default()))
+}
+
+pub fn contains_devanagari(text: &str) -> bool {
+    text.chars().any(|c| ('\u{0900}'..='\u{097F}').contains(&c))
+}
+
+fn hindi_word_to_visemes(word: &str) -> Vec<(f32, f32, f32, f32, f32, &'static str)> {
+    let mut seq = Vec::new();
+    for ch in word.chars() {
+        if !('\u{0900}'..='\u{097F}').contains(&ch) {
+            continue;
+        }
+        match ch {
+            'आ' | 'अ' | 'ा' => seq.push((0.90, 0.05, 0.0, 0.14, 0.06, "A")),
+            'इ' | 'ई' | 'ि' | 'ी' => seq.push((0.08, 0.85, 0.0, 0.30, 0.0, "I")),
+            'उ' | 'ऊ' | 'ु' | 'ू' => seq.push((0.08, 0.0, 0.86, 0.0, 0.24, "U")),
+            'ए' | 'ऐ' | 'े' | 'ै' => seq.push((0.20, 0.22, 0.0, 0.84, 0.0, "E")),
+            'ओ' | 'औ' | 'ो' | 'ौ' | 'ऑ' | 'ॉ' => seq.push((0.26, 0.0, 0.22, 0.0, 0.88, "O")),
+            'प' | 'फ' | 'ब' | 'भ' | 'म' => seq.push((0.0, 0.0, 0.02, 0.0, 0.0, "M/P")),
+            '्' | 'ं' | 'ः' | 'ँ' => {}
+            _ => seq.push((0.42, 0.18, 0.08, 0.16, 0.12, "HI")),
+        }
+    }
+    seq
+}
+
+pub fn find_tts_models_dir(root_dir: &Path) -> Option<PathBuf> {
+    let mut cands = vec![
+        root_dir.join("models_tts"),
+        root_dir.join("tts_models"),
+        root_dir.join("assets").join("tts_models"),
+    ];
+    if let Some(parent) = root_dir.parent() {
+        cands.push(parent.join("akira").join("runtime").join("tts_models"));
+    }
+    cands.into_iter().find(|d| {
+        d.is_dir()
+            && (d.join("piper-hi.onnx").is_file()
+                || d.join("kokoro-v0_19.onnx").is_file()
+                || d.join("kokoro-v1.0.int8.onnx").is_file()
+                || d.join("kokoro-v0_19.int8.onnx").is_file())
+    })
+}
+
+fn find_tts_worker_script(root_dir: &Path) -> Option<PathBuf> {
+    let mut cands = vec![root_dir.join("tts_worker.py")];
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            cands.push(dir.join("tts_worker.py"));
+            if let Some(p1) = dir.parent() {
+                cands.push(p1.join("tts_worker.py"));
+                if let Some(p2) = p1.parent() {
+                    cands.push(p2.join("tts_worker.py"));
+                }
+            }
+        }
+    }
+    cands.into_iter().find(|p| p.is_file())
+}
+
+fn find_python_exe(root_dir: &Path) -> Option<PathBuf> {
+    let mut cands = Vec::new();
+    if let Ok(custom) = std::env::var("AURA_PYTHON") {
+        if !custom.trim().is_empty() {
+            cands.push(PathBuf::from(custom.trim()));
+        }
+    }
+    cands.push(root_dir.join(".venv").join("Scripts").join("python.exe"));
+    if let Some(parent) = root_dir.parent() {
+        cands.push(parent.join("akira").join(".venv").join("Scripts").join("python.exe"));
+    }
+    cands.into_iter().find(|p| p.is_file())
+}
+
+/// Immediately terminate an active Python synthesis worker process when user triggers Stop.
+pub fn stop_offline_tts_if_busy() {
+    if !WORKER_IN_FLIGHT.load(Ordering::Relaxed) {
+        return;
+    }
+    if let Ok(mut guard) = worker_child_lock().lock() {
+        if let Some(mut child) = guard.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+    if let Ok(mut st) = tts_status_lock().lock() {
+        st.active_engine = "unloaded".to_string();
+        st.rss_mb = 0.0;
+        st.worker_running = false;
+    }
+}
+
+pub fn probe_offline_capabilities(root_dir: &Path, last_backend: &str) -> TtsStatusInfo {
+    let models_dir = find_tts_models_dir(root_dir);
+    let has_kokoro = models_dir.as_ref().is_some_and(|d| {
+        d.join("kokoro-v1.0.int8.onnx").is_file()
+            || d.join("kokoro-v0_19.int8.onnx").is_file()
+            || d.join("kokoro-v0_19.onnx").is_file()
+    });
+    let has_piper_hi = models_dir
+        .as_ref()
+        .is_some_and(|d| d.join("piper-hi.onnx").is_file());
+    let python_available =
+        find_python_exe(root_dir).is_some() && find_tts_worker_script(root_dir).is_some();
+
+    let worker_alive = worker_child_lock()
+        .lock()
+        .ok()
+        .and_then(|mut g| g.as_mut().map(|c| matches!(c.try_wait(), Ok(None))))
+        .unwrap_or(false);
+
+    let mut info = tts_status_lock().lock().unwrap().clone();
+    if !worker_alive {
+        info.active_engine = "unloaded".to_string();
+        info.rss_mb = 0.0;
+    }
+    info.worker_running = worker_alive;
+    info.has_kokoro = has_kokoro;
+    info.has_piper_hi = has_piper_hi;
+    info.models_dir = models_dir
+        .map(|d| d.display().to_string())
+        .unwrap_or_default();
+    info.python_available = python_available;
+    info.last_backend = last_backend.to_string();
+    *tts_status_lock().lock().unwrap() = info.clone();
+    info
+}
+
+pub fn get_tts_status(root_dir: &Path, last_backend: &str) -> TtsStatusInfo {
+    let mut info = probe_offline_capabilities(root_dir, last_backend);
+    if info.worker_running && !WORKER_IN_FLIGHT.load(Ordering::Relaxed) {
+        if let Ok(resp) = send_worker_command_if_running(&json!({ "cmd": "status" })) {
+            if resp["ok"].as_bool() == Some(true) {
+                info.active_engine = resp["engine"].as_str().unwrap_or("unloaded").to_string();
+                info.rss_mb = resp["rss_mb"].as_f64().unwrap_or(0.0) as f32;
+                *tts_status_lock().lock().unwrap() = info.clone();
+            }
+        }
+    }
+    info
+}
+
+pub fn set_tts_idle_ttl(ttl_sec: u32) {
+    let worker_alive = worker_child_lock()
+        .lock()
+        .ok()
+        .and_then(|mut g| g.as_mut().map(|c| matches!(c.try_wait(), Ok(None))))
+        .unwrap_or(false);
+    if worker_alive && !WORKER_IN_FLIGHT.load(Ordering::Relaxed) {
+        let _ = send_worker_command_if_running(&json!({ "cmd": "set_ttl", "ttl_sec": ttl_sec }));
+    }
+}
+
+pub fn unload_tts_models(root_dir: &Path, kill_process: bool, last_backend: &str) -> TtsStatusInfo {
+    if kill_process {
+        if let Ok(mut io_guard) = worker_io_lock().try_lock() {
+            if let Some(mut io) = io_guard.take() {
+                let _ = io.stdin.write_all(b"{\"cmd\":\"quit\"}\n");
+                let _ = io.stdin.flush();
+            }
+        }
+        if let Ok(mut c_guard) = worker_child_lock().lock() {
+            if let Some(mut child) = c_guard.take() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        }
+        if let Ok(mut st) = tts_status_lock().lock() {
+            st.active_engine = "unloaded".to_string();
+            st.rss_mb = 0.0;
+            st.worker_running = false;
+        }
+    } else if !WORKER_IN_FLIGHT.load(Ordering::Relaxed) {
+        if let Ok(resp) = send_worker_command_if_running(&json!({ "cmd": "unload" })) {
+            if let Ok(mut st) = tts_status_lock().lock() {
+                st.active_engine = resp["engine"].as_str().unwrap_or("unloaded").to_string();
+                st.rss_mb = resp["rss_mb"].as_f64().unwrap_or(0.0) as f32;
+            }
+        }
+    }
+    probe_offline_capabilities(root_dir, last_backend)
+}
+
+fn send_worker_command_if_running(req: &Value) -> Result<Value, String> {
+    let mut io_guard = worker_io_lock()
+        .lock()
+        .map_err(|_| "TTS worker IO lock poisoned".to_string())?;
+    let Some(io) = io_guard.as_mut() else {
+        return Err("TTS worker not running".to_string());
+    };
+    let line = serde_json::to_string(req).map_err(|e| format!("JSON encode error: {e}"))?;
+    if io.stdin.write_all(line.as_bytes()).is_err()
+        || io.stdin.write_all(b"\n").is_err()
+        || io.stdin.flush().is_err()
+    {
+        *io_guard = None;
+        return Err("Failed writing to TTS worker".to_string());
+    }
+    let mut resp_line = String::new();
+    match io.stdout.read_line(&mut resp_line) {
+        Ok(0) | Err(_) => {
+            *io_guard = None;
+            Err("TTS worker closed stdout".to_string())
+        }
+        Ok(_) => serde_json::from_str::<Value>(resp_line.trim())
+            .map_err(|e| format!("Invalid worker JSON: {e}")),
+    }
+}
+
+fn ensure_and_call_worker(
+    root_dir: &Path,
+    ttl_sec: u32,
+    req: &Value,
+) -> Result<Value, String> {
+    let python = find_python_exe(root_dir).ok_or_else(|| "Python venv not found for offline neural TTS".to_string())?;
+    let script = find_tts_worker_script(root_dir).ok_or_else(|| "tts_worker.py not found".to_string())?;
+    let models_dir = find_tts_models_dir(root_dir).ok_or_else(|| "No offline TTS models found".to_string())?;
+
+    let mut io_guard = worker_io_lock()
+        .lock()
+        .map_err(|_| "TTS worker lock poisoned".to_string())?;
+
+    let need_spawn = {
+        let mut child_guard = worker_child_lock().lock().unwrap();
+        let alive = child_guard
+            .as_mut()
+            .is_some_and(|c| matches!(c.try_wait(), Ok(None)));
+        if !alive || io_guard.is_none() {
+            *child_guard = None;
+            *io_guard = None;
+            true
+        } else {
+            false
+        }
+    };
+
+    if need_spawn {
+        let mut cmd = Command::new(&python);
+        cmd.arg(&script)
+            .arg(&models_dir)
+            .env("AURA_TTS_IDLE_TTL", ttl_sec.to_string())
+            .env("PYTHONIOENCODING", "utf-8")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x08000000);
+        }
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| format!("Failed spawning tts_worker.py: {e}"))?;
+        let stdin = child.stdin.take().ok_or("Missing worker stdin")?;
+        let stdout = child.stdout.take().ok_or("Missing worker stdout")?;
+        *io_guard = Some(WorkerIo {
+            stdin,
+            stdout: BufReader::new(stdout),
+        });
+        *worker_child_lock().lock().unwrap() = Some(child);
+    }
+
+    WORKER_IN_FLIGHT.store(true, Ordering::Relaxed);
+    let call_res = (|| -> Result<Value, String> {
+        let io = io_guard.as_mut().ok_or("Worker IO unavailable")?;
+        let line = serde_json::to_string(req).map_err(|e| format!("JSON encode error: {e}"))?;
+        io.stdin
+            .write_all(line.as_bytes())
+            .and_then(|_| io.stdin.write_all(b"\n"))
+            .and_then(|_| io.stdin.flush())
+            .map_err(|e| format!("Worker write failed: {e}"))?;
+
+        let mut resp_line = String::new();
+        let n = io
+            .stdout
+            .read_line(&mut resp_line)
+            .map_err(|e| format!("Worker read failed: {e}"))?;
+        if n == 0 {
+            return Err("Worker interrupted/closed".to_string());
+        }
+        serde_json::from_str::<Value>(resp_line.trim())
+            .map_err(|e| format!("Worker returned bad JSON: {e}"))
+    })();
+    WORKER_IN_FLIGHT.store(false, Ordering::Relaxed);
+
+    match call_res {
+        Ok(val) => {
+            if let Ok(mut st) = tts_status_lock().lock() {
+                if let Some(eng) = val["engine"].as_str() {
+                    st.active_engine = eng.to_string();
+                }
+                if let Some(rss) = val["rss_mb"].as_f64() {
+                    st.rss_mb = rss as f32;
+                }
+                st.worker_running = true;
+            }
+            Ok(val)
+        }
+        Err(e) => {
+            *io_guard = None;
+            if let Ok(mut cg) = worker_child_lock().lock() {
+                if let Some(mut c) = cg.take() {
+                    let _ = c.kill();
+                    let _ = c.wait();
+                }
+            }
+            if let Ok(mut st) = tts_status_lock().lock() {
+                st.active_engine = "unloaded".to_string();
+                st.rss_mb = 0.0;
+                st.worker_running = false;
+            }
+            Err(e)
+        }
+    }
+}
+
+pub fn split_bilingual_clauses(text: &str, lang_mode: &str) -> Vec<(String, String, u32)> {
+    let mut raw_clauses: Vec<(String, u32)> = Vec::new();
+    let mut cur = String::new();
+    for ch in text.chars() {
+        if matches!(ch, '।' | '.' | '!' | '?' | '\n') {
+            cur.push(ch);
+            let t = cur.trim().to_string();
+            if !t.is_empty() {
+                raw_clauses.push((t, 230));
+            }
+            cur.clear();
+        } else if matches!(ch, ',' | ';' | ':') && cur.chars().count() >= 18 {
+            cur.push(ch);
+            let t = cur.trim().to_string();
+            if !t.is_empty() {
+                raw_clauses.push((t, 120));
+            }
+            cur.clear();
+        } else {
+            cur.push(ch);
+        }
+    }
+    let tail = cur.trim().to_string();
+    if !tail.is_empty() {
+        raw_clauses.push((tail, 160));
+    }
+    if raw_clauses.is_empty() {
+        return Vec::new();
+    }
+
+    let forced = match lang_mode.to_lowercase().as_str() {
+        "en" => Some("en"),
+        "hi" => Some("hi"),
+        _ => None,
+    };
+
+    let mut out = Vec::new();
+    for (clause, pause_ms) in raw_clauses {
+        if let Some(fl) = forced {
+            out.push((clause, fl.to_string(), pause_ms));
+            continue;
+        }
+        let has_deva = contains_devanagari(&clause);
+        let latin_runs = clause
+            .split_whitespace()
+            .filter(|w| w.chars().filter(|c| c.is_ascii_alphabetic()).count() >= 2)
+            .count();
+
+        if !has_deva {
+            out.push((clause, "en".to_string(), pause_ms));
+        } else if latin_runs == 0 {
+            out.push((clause, "hi".to_string(), pause_ms));
+        } else {
+            // Split mixed Hinglish clause seamlessly across script boundaries
+            let words: Vec<&str> = clause.split_whitespace().collect();
+            let mut seg_words: Vec<&str> = Vec::new();
+            let mut seg_lang: Option<&str> = None;
+            for (idx, w) in words.iter().enumerate() {
+                let w_is_deva = contains_devanagari(w);
+                let w_is_latin = w.chars().any(|c| c.is_ascii_alphabetic());
+                let w_lang = if w_is_deva {
+                    "hi"
+                } else if w_is_latin {
+                    "en"
+                } else {
+                    seg_lang.unwrap_or("en")
+                };
+                if let Some(cur_l) = seg_lang {
+                    if cur_l != w_lang && !seg_words.is_empty() {
+                        out.push((seg_words.join(" "), cur_l.to_string(), 35));
+                        seg_words.clear();
+                    }
+                }
+                seg_lang = Some(w_lang);
+                seg_words.push(w);
+                if idx + 1 == words.len() && !seg_words.is_empty() {
+                    out.push((seg_words.join(" "), seg_lang.unwrap_or("en").to_string(), pause_ms));
+                }
+            }
+        }
+    }
+    out
+}
+
+fn emotion_pitch_and_gain(emotion: &str, emo_str: f32) -> (f32, f32) {
+    let s = emo_str.clamp(0.0, 1.5);
+    let (base_st, base_gain) = match emotion {
+        "joy" => (0.75, 1.05),
+        "fun" => (0.60, 1.04),
+        "surprised" => (0.95, 1.07),
+        "shy" => (0.35, 0.91),
+        "sorrow" => (-0.65, 0.89),
+        "angry" => (-0.30, 1.10),
+        "think" => (-0.20, 0.96),
+        "relaxed" => (-0.15, 0.97),
+        _ => (0.0, 1.0),
+    };
+    (base_st * s, 1.0 + (base_gain - 1.0) * s.min(1.0))
+}
+
+/// Duration-preserving OLA pitch shifter + amplitude scaling + anti-click edge fades.
+pub fn pitch_shift_ola(pcm16: &[i16], sr: u32, semitones: f32, gain: f32) -> Vec<i16> {
+    if pcm16.is_empty() {
+        return Vec::new();
+    }
+    let st = semitones.clamp(-5.0, 5.0);
+    if st.abs() < 0.05 && (gain - 1.0).abs() < 0.02 {
+        let mut out = pcm16.to_vec();
+        apply_edge_fades(&mut out, sr);
+        return out;
+    }
+    if st.abs() < 0.05 {
+        let mut out: Vec<i16> = pcm16
+            .iter()
+            .map(|&s| ((s as f32 * gain).clamp(-32767.0, 32767.0)) as i16)
+            .collect();
+        apply_edge_fades(&mut out, sr);
+        return out;
+    }
+
+    let win_len = ((sr as f32 * 0.028) as usize).clamp(256, 1536);
+    let hop = (win_len / 4).max(64);
+    let ratio = 2.0f32.powf(st / 12.0);
+    let n = pcm16.len();
+
+    let hann: Vec<f32> = (0..win_len)
+        .map(|i| {
+            let ph = 2.0 * std::f32::consts::PI * (i as f32) / ((win_len - 1) as f32);
+            0.5 * (1.0 - ph.cos())
+        })
+        .collect();
+
+    let mut out_acc = vec![0.0f32; n];
+    let mut norm_acc = vec![0.0f32; n];
+
+    let mut out_pos = 0usize;
+    while out_pos < n {
+        let read_start = out_pos as f32;
+        for j in 0..win_len {
+            let dst = out_pos + j;
+            if dst >= n {
+                break;
+            }
+            let src_f = (read_start + (j as f32) * ratio).min((n - 1) as f32);
+            let i0 = src_f.floor() as usize;
+            let i1 = (i0 + 1).min(n - 1);
+            let frac = src_f - i0 as f32;
+            let sample = pcm16[i0] as f32 * (1.0 - frac) + pcm16[i1] as f32 * frac;
+            let w = hann[j];
+            out_acc[dst] += sample * w * w;
+            norm_acc[dst] += w * w;
+        }
+        out_pos += hop;
+    }
+
+    let mut out = Vec::with_capacity(n);
+    for i in 0..n {
+        let v = if norm_acc[i] > 1e-4 {
+            out_acc[i] / norm_acc[i]
+        } else {
+            pcm16[i] as f32
+        };
+        out.push(((v * gain).clamp(-32767.0, 32767.0)) as i16);
+    }
+    apply_edge_fades(&mut out, sr);
+    out
+}
+
+fn apply_edge_fades(pcm: &mut [i16], sr: u32) {
+    let fade = ((sr as f32 * 0.008) as usize).min(pcm.len() / 2);
+    if fade == 0 {
+        return;
+    }
+    for i in 0..fade {
+        let w = i as f32 / fade as f32;
+        pcm[i] = (pcm[i] as f32 * w) as i16;
+        let ri = pcm.len() - 1 - i;
+        pcm[ri] = (pcm[ri] as f32 * w) as i16;
+    }
+}
+
+fn resample_linear_mono(pcm: &[i16], from_sr: u32, to_sr: u32) -> Vec<i16> {
+    if from_sr == 0 || to_sr == 0 || from_sr == to_sr || pcm.is_empty() {
+        return pcm.to_vec();
+    }
+    let out_len = ((pcm.len() as f64) * (to_sr as f64 / from_sr as f64)).round().max(1.0) as usize;
+    let ratio = (pcm.len().saturating_sub(1)) as f64 / (out_len.saturating_sub(1).max(1)) as f64;
+    let mut out = Vec::with_capacity(out_len);
+    for i in 0..out_len {
+        let pos = i as f64 * ratio;
+        let i0 = (pos.floor() as usize).min(pcm.len() - 1);
+        let i1 = (i0 + 1).min(pcm.len() - 1);
+        let f = (pos - i0 as f64) as f32;
+        let v = pcm[i0] as f32 * (1.0 - f) + pcm[i1] as f32 * f;
+        out.push(v.clamp(-32767.0, 32767.0) as i16);
+    }
+    out
+}
+
+fn resolve_clause_emotion(clause: &str, segments: &[CueSegment], prefs: &VoiceStudioPrefs) -> String {
+    let ov = prefs.voice_emotion.trim().to_lowercase();
+    if !ov.is_empty() && ov != "auto" {
+        return ov;
+    }
+    let c_low = clause.to_lowercase();
+    for seg in segments {
+        let s_low = seg.text.to_lowercase();
+        if !s_low.is_empty() && (c_low.contains(&s_low) || s_low.contains(&c_low)) {
+            if !seg.emotion.trim().is_empty() {
+                return seg.emotion.trim().to_lowercase();
+            }
+        }
+    }
+    let (em, _, _) = classify_text_cue(clause, "neutral");
+    em
+}
+
+fn edge_voice_for_clause(lang: &str, edge_default: &str, prefs: &VoiceStudioPrefs) -> String {
+    if lang == "hi" {
+        let hi = prefs.edge_hi_voice.trim();
+        return if hi.is_empty() {
+            "hi-IN-SwaraNeural".to_string()
+        } else {
+            hi.to_string()
+        };
+    }
+    match prefs.en_voice.as_str() {
+        "bf_emma" => "en-GB-SoniaNeural".to_string(),
+        "bf_isabella" => "en-GB-LibbyNeural".to_string(),
+        "bm_george" => "en-GB-RyanNeural".to_string(),
+        "bm_lewis" => "en-GB-ThomasNeural".to_string(),
+        "am_adam" | "am_michael" => "en-US-GuyNeural".to_string(),
+        "af_nicole" => "en-US-JennyNeural".to_string(),
+        "af_sarah" | "af_sky" => "en-US-AriaNeural".to_string(),
+        _ => {
+            if edge_default.trim().is_empty() {
+                "en-US-AvaNeural".to_string()
+            } else {
+                edge_default.to_string()
+            }
+        }
+    }
+}
+
+pub fn decode_b64_pcm16(b64: &str) -> Result<Vec<i16>, String> {
+    let raw = STANDARD.decode(b64).map_err(|e| format!("PCM base64 decode error: {e}"))?;
+    let valid = raw.len() & !1;
+    let mut pcm = Vec::with_capacity(valid / 2);
+    for ch in raw[..valid].chunks_exact(2) {
+        pcm.push(i16::from_le_bytes([ch[0], ch[1]]));
+    }
+    Ok(pcm)
+}
+
+async fn try_offline_neural_clauses(
+    root_dir: &Path,
+    clean: &str,
+    clauses: &[(String, String, u32)],
+    segments: &[CueSegment],
+    speed: f32,
+    vp: &VoiceStudioPrefs,
+    gen_id: u64,
+    current_gen: &Arc<AtomicU64>,
+) -> Result<Option<SynthResult>, String> {
+    let mut combined_pcm = Vec::<i16>::new();
+    let target_sr = 24000u32;
+    let mut last_engine = String::new();
+
+    for (clause, c_lang, pause_ms) in clauses {
+        if current_gen.load(Ordering::Relaxed) != gen_id {
+            return Err("Speech stopped.".to_string());
+        }
+        let c_emo = resolve_clause_emotion(clause, segments, vp);
+        let req = json!({
+            "cmd": "synth",
+            "text": clause,
+            "lang": c_lang,
+            "emotion": c_emo,
+            "emotion_strength": vp.emotion_strength,
+            "en_voice": vp.en_voice,
+            "en_blend_voice": vp.en_blend_voice,
+            "en_blend_mix": vp.en_blend_mix,
+            "hi_voice": vp.hi_voice,
+            "speed": speed,
+        });
+        let root_c = root_dir.to_path_buf();
+        let ttl = vp.unload_ttl_sec;
+        let resp_res = tokio::task::spawn_blocking(move || ensure_and_call_worker(&root_c, ttl, &req))
+            .await
+            .map_err(|e| format!("TTS worker task panic: {e}"))?;
+
+        if current_gen.load(Ordering::Relaxed) != gen_id {
+            return Err("Speech stopped.".to_string());
+        }
+
+        match resp_res {
+            Ok(resp) if resp["ok"].as_bool() == Some(true) => {
+                let b64 = resp["pcm16_b64"].as_str().ok_or("Missing pcm16_b64")?;
+                let sr = resp["sample_rate"].as_u64().unwrap_or(24000) as u32;
+                let raw_pcm = decode_b64_pcm16(b64)?;
+                let (emo_st, emo_gain) = emotion_pitch_and_gain(&c_emo, vp.emotion_strength);
+                let total_st = (vp.pitch_semitones + emo_st * 0.72).clamp(-4.5, 4.5);
+                let shaped = pitch_shift_ola(&raw_pcm, sr, total_st, emo_gain);
+                let resampled = resample_linear_mono(&shaped, sr, target_sr);
+                combined_pcm.extend_from_slice(&resampled);
+
+                let gap_ms = ((*pause_ms as f32) * vp.pause_scale).round() as usize;
+                let sil = (target_sr as usize * gap_ms) / 1000;
+                combined_pcm.resize(combined_pcm.len() + sil, 0);
+                last_engine = resp["engine"].as_str().unwrap_or("offline_neural").to_string();
+            }
+            Ok(resp) => {
+                eprintln!("[AURA Offline TTS] clause failed: {}", resp["error"]);
+                return Ok(None);
+            }
+            Err(e) => {
+                eprintln!("[AURA Offline TTS] unavailable ({e}), checking fallback.");
+                return Ok(None);
+            }
+        }
+    }
+
+    if combined_pcm.is_empty() {
+        return Ok(None);
+    }
+    if current_gen.load(Ordering::Relaxed) != gen_id {
+        return Err("Speech stopped.".to_string());
+    }
+    let duration_sec = (combined_pcm.len() as f32 / target_sr as f32).max(0.1);
+    let word_spans = generate_proportional_word_spans(clean, duration_sec);
+    let spectral = compute_spectral_timeline(&combined_pcm, target_sr);
+    let cues = build_cue_timeline(clean, duration_sec, segments);
+    Ok(Some(SynthResult {
+        pcm16: combined_pcm,
+        sample_rate: target_sr,
+        duration_sec,
+        word_spans,
+        viseme_spans: Vec::new(),
+        spectral,
+        cues,
+        backend_used: if last_engine.is_empty() {
+            "offline_neural".to_string()
+        } else {
+            last_engine
+        },
+        reply_text: clean.to_string(),
+    }))
+}
+
+pub async fn synthesize_speech_with_prefs(
+    root_dir: &Path,
+    text: &str,
+    segments: &[CueSegment],
+    backend: &str,
+    voice: &str,
+    rate: i32,
+    voice_prefs: &VoiceStudioPrefs,
+    gen_id: u64,
+    current_gen: &Arc<AtomicU64>,
+) -> Result<SynthResult, String> {
+    let clean = sanitize_spoken_text(text);
+    if clean.is_empty() {
+        return Err("Nothing to speak.".to_string());
+    }
+    if current_gen.load(Ordering::Relaxed) != gen_id {
+        return Err("Speech stopped.".to_string());
+    }
+
+    let clauses = split_bilingual_clauses(&clean, &voice_prefs.language);
+    let mut vp = voice_prefs.clone();
+    vp.clamp_in_place();
+    let speed = (1.0 + (rate as f32) * 0.08).clamp(0.68, 1.45);
+
+    if backend.eq_ignore_ascii_case("offline_neural") {
+        if let Some(res) = try_offline_neural_clauses(
+            root_dir, &clean, &clauses, segments, speed, &vp, gen_id, current_gen,
+        )
+        .await?
+        {
+            return Ok(res);
+        }
+    }
+
+    if backend.eq_ignore_ascii_case("edge") {
+        let mut combined_pcm = Vec::<i16>::new();
+        let target_sr = 24000u32;
+        let mut edge_failed = false;
+
+        for (clause, c_lang, pause_ms) in &clauses {
+            if current_gen.load(Ordering::Relaxed) != gen_id {
+                return Err("Speech stopped.".to_string());
+            }
+            let c_emo = resolve_clause_emotion(clause, segments, &vp);
+            let (emo_st, emo_gain) = emotion_pitch_and_gain(&c_emo, vp.emotion_strength);
+            let pitch_pct = ((vp.pitch_semitones + emo_st) * 6.0).round() as i32;
+            let e_voice = edge_voice_for_clause(c_lang, voice, &vp);
+            match synthesize_edge_online_prosody(clause, &e_voice, rate, pitch_pct).await {
+                Ok((raw_pcm, sr, _, _)) => {
+                    let gained = pitch_shift_ola(&raw_pcm, sr, 0.0, emo_gain);
+                    let resampled = resample_linear_mono(&gained, sr, target_sr);
+                    combined_pcm.extend_from_slice(&resampled);
+                    let gap_ms = ((*pause_ms as f32) * vp.pause_scale).round() as usize;
+                    let sil = (target_sr as usize * gap_ms) / 1000;
+                    combined_pcm.resize(combined_pcm.len() + sil, 0);
+                }
+                Err(err) => {
+                    eprintln!("[AURA TTS] Edge-TTS unavailable ({err}), switching to Offline Neural / SAPI.");
+                    edge_failed = true;
+                    break;
+                }
+            }
+        }
+
+        if !edge_failed && !combined_pcm.is_empty() {
+            if current_gen.load(Ordering::Relaxed) != gen_id {
+                return Err("Speech stopped.".to_string());
+            }
+            let duration_sec = (combined_pcm.len() as f32 / target_sr as f32).max(0.1);
+            let word_spans = generate_proportional_word_spans(&clean, duration_sec);
+            let spectral = compute_spectral_timeline(&combined_pcm, target_sr);
+            let cues = build_cue_timeline(&clean, duration_sec, segments);
+            return Ok(SynthResult {
+                pcm16: combined_pcm,
+                sample_rate: target_sr,
+                duration_sec,
+                word_spans,
+                viseme_spans: Vec::new(),
+                spectral,
+                cues,
+                backend_used: "edge".to_string(),
+                reply_text: clean,
+            });
+        }
+
+        // Edge failed -> seamlessly use Offline Neural (Kokoro/Piper) before falling back to SAPI!
+        if let Some(res) = try_offline_neural_clauses(
+            root_dir, &clean, &clauses, segments, speed, &vp, gen_id, current_gen,
+        )
+        .await?
+        {
+            return Ok(res);
+        }
+    }
+
+    if current_gen.load(Ordering::Relaxed) != gen_id {
+        return Err("Speech stopped.".to_string());
+    }
+    let clean_c = clean.clone();
+    let main_emo = resolve_clause_emotion(&clean, segments, &vp);
+    let (emo_st, emo_gain) = emotion_pitch_and_gain(&main_emo, vp.emotion_strength);
+    let prefer_female = !vp.en_voice.starts_with("am_")
+        && !vp.en_voice.starts_with("bm_")
+        && !vp.hi_voice.contains("Madhur");
+    let xml_pitch = ((vp.pitch_semitones + emo_st) * 1.5).round() as i32;
+    let (raw_pcm, sr, mut word_spans, viseme_spans) =
+        tokio::task::spawn_blocking(move || {
+            synthesize_sapi_offline_with_prefs(&clean_c, rate, prefer_female, xml_pitch)
+        })
+        .await
+        .map_err(|e| format!("SAPI task panic: {e}"))??;
+    if current_gen.load(Ordering::Relaxed) != gen_id {
+        return Err("Speech stopped.".to_string());
+    }
+    let total_st = (vp.pitch_semitones + emo_st * 0.65).clamp(-4.5, 4.5);
+    let pcm16 = pitch_shift_ola(&raw_pcm, sr, total_st, emo_gain);
+
+    let duration_sec = (pcm16.len() as f32 / sr.max(1) as f32).max(0.1);
+    if word_spans.is_empty() {
+        word_spans = generate_proportional_word_spans(&clean, duration_sec);
+    }
+    let spectral = compute_spectral_timeline(&pcm16, sr);
+    let cues = build_cue_timeline(&clean, duration_sec, segments);
+
+    Ok(SynthResult {
+        pcm16,
+        sample_rate: sr,
+        duration_sec,
+        word_spans,
+        viseme_spans,
+        spectral,
+        cues,
+        backend_used: "sapi".to_string(),
+        reply_text: clean,
+    })
+}
+
+#[allow(dead_code)]
 pub async fn synthesize_speech(
     text: &str,
     segments: &[CueSegment],
@@ -911,51 +1823,19 @@ pub async fn synthesize_speech(
     voice: &str,
     rate: i32,
 ) -> Result<SynthResult, String> {
-    let clean = sanitize_spoken_text(text);
-    if clean.is_empty() {
-        return Err("Nothing to speak.".to_string());
-    }
-
-    let mut used = "sapi".to_string();
-    let (pcm16, sample_rate, mut word_spans, viseme_spans) = if backend.eq_ignore_ascii_case("edge") {
-        match synthesize_edge_online(&clean, voice, rate).await {
-            Ok(res) => {
-                used = "edge".to_string();
-                res
-            }
-            Err(err) => {
-                eprintln!("[AURA TTS] Edge-TTS unavailable ({err}), switching offline to SAPI.");
-                let clean_c = clean.clone();
-                tokio::task::spawn_blocking(move || synthesize_sapi_offline_blocking(&clean_c, rate))
-                    .await
-                    .map_err(|e| format!("SAPI task panic: {e}"))??
-            }
-        }
-    } else {
-        let clean_c = clean.clone();
-        tokio::task::spawn_blocking(move || synthesize_sapi_offline_blocking(&clean_c, rate))
-            .await
-            .map_err(|e| format!("SAPI task panic: {e}"))??
-    };
-
-    let duration_sec = (pcm16.len() as f32 / sample_rate.max(1) as f32).max(0.1);
-    if word_spans.is_empty() {
-        word_spans = generate_proportional_word_spans(&clean, duration_sec);
-    }
-    let spectral = compute_spectral_timeline(&pcm16, sample_rate);
-    let cues = build_cue_timeline(&clean, duration_sec, segments);
-
-    Ok(SynthResult {
-        pcm16,
-        sample_rate,
-        duration_sec,
-        word_spans,
-        viseme_spans,
-        spectral,
-        cues,
-        backend_used: used,
-        reply_text: clean,
-    })
+    let gen = Arc::new(AtomicU64::new(1));
+    synthesize_speech_with_prefs(
+        Path::new("."),
+        text,
+        segments,
+        backend,
+        voice,
+        rate,
+        &VoiceStudioPrefs::default(),
+        1,
+        &gen,
+    )
+    .await
 }
 
 pub struct PlaybackHandle {
@@ -1157,5 +2037,64 @@ mod tests {
             assert!(words.len() >= 3);
             assert!(!visemes.is_empty(), "Expected native Win32 SAPI viseme events");
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn test_sapi_gender_voice_switching() {
+        let same_txt = "Hello, testing voice identity today.";
+        let fem = synthesize_sapi_offline_with_prefs(same_txt, 1, true, 0);
+        let mal = synthesize_sapi_offline_with_prefs(same_txt, 1, false, 0);
+        if let (Ok((pf, srf, _, _)), Ok((pm, srm, _, _))) = (fem, mal) {
+            assert_eq!(srf, 22050);
+            assert_eq!(srm, 22050);
+            assert!(pf.len() > 2000 && pm.len() > 2000);
+            assert_ne!(pf, pm, "Expected distinct Female (Zira) vs Male (David) SAPI waveforms for identical text");
+        }
+    }
+
+    #[test]
+    fn test_bilingual_clauses_and_hindi_visemes() {
+        assert!(contains_devanagari("नमस्ते दोस्त"));
+        assert!(!contains_devanagari("Hello world!"));
+
+        let deva_vis = word_to_visemes("नमस्ते");
+        assert!(!deva_vis.is_empty());
+        assert!(deva_vis.iter().any(|v| v.0 > 0.3));
+
+        let mixed = split_bilingual_clauses("Hello दोस्त! आज मौसम बहुत अच्छा है।", "auto");
+        assert!(mixed.len() >= 3);
+        assert_eq!(mixed[0].1, "en");
+        assert_eq!(mixed[1].1, "hi");
+        assert_eq!(mixed.last().unwrap().1, "hi");
+
+        let forced_hi = split_bilingual_clauses("Hello friend.", "hi");
+        assert_eq!(forced_hi[0].1, "hi");
+    }
+
+    #[test]
+    fn test_ola_pitch_shift_and_generation_cancel() {
+        let sr = 24000u32;
+        let samples: Vec<i16> = (0..4800)
+            .map(|i| ((i as f32 * 2.0 * std::f32::consts::PI * 220.0 / sr as f32).sin() * 10000.0) as i16)
+            .collect();
+        let shifted = pitch_shift_ola(&samples, sr, 1.5, 1.05);
+        assert_eq!(shifted.len(), samples.len());
+        assert!(shifted.iter().any(|&s| s.abs() > 1000));
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let gen = Arc::new(AtomicU64::new(9));
+        let res = rt.block_on(synthesize_speech_with_prefs(
+            Path::new("."),
+            "Should cancel",
+            &[],
+            "sapi",
+            "",
+            0,
+            &VoiceStudioPrefs::default(),
+            8,
+            &gen,
+        ));
+        assert!(res.is_err());
     }
 }

@@ -27,7 +27,7 @@
         <button id="btn-models" class="btn" title="Switch or drop 2D/3D avatar models">Models</button>
         <button id="btn-studio" class="btn" title="Pose It, Situation Animations, Hands, Emotions &amp; Rig Studio">Pose Studio</button>
         <button id="btn-theme" class="btn" title="Open-Source Themes &amp; Avatar Stage Background">Themes</button>
-        <button id="btn-audio" class="btn" title="Mic Priority List, Speaker, TTS &amp; .env">Audio</button>
+        <button id="btn-audio" class="btn" title="Hindi &amp; English Voice Studio, RAM Control, Mic Priority &amp; Speaker">Voice Studio</button>
       </div>
 
       <div id="canvas-wrap">
@@ -343,13 +343,137 @@
         </div>
       </div>
 
-      <!-- Audio & Mics Drawer -->
+      <!-- Voice & Audio Studio Drawer -->
       <div id="drawer-audio" class="drawer">
         <div class="drawer-hdr">
-          <h2>Audio &amp; Mic Priority</h2>
+          <h2>Voice &amp; Audio Studio</h2>
           <button class="ghost" data-close-drawer>Back to Chat</button>
         </div>
-        <div class="scroll">
+        <div class="tab-bar">
+          <button class="tab-btn active" data-audio-tab="voice">Voice Studio</button>
+          <button class="tab-btn" data-audio-tab="sync">Lip &amp; Sync</button>
+          <button class="tab-btn" data-audio-tab="devices">Mic &amp; Speaker</button>
+        </div>
+
+        <!-- Tab 1: Offline Bilingual Voice Studio (EN + HI) & Instant Stop -->
+        <div id="audio-voice" class="scroll">
+          <div class="card">
+            <div class="row">
+              <span class="sec-lbl">ENGINE &amp; RAM BUDGET</span>
+              <span class="spacer"></span>
+              <span id="tts-ram-badge" class="ram-pill">0.0 MB · Unloaded</span>
+            </div>
+            <select id="tts-select">
+              <option value="offline_neural">Offline Neural EN + HI (Auto Unloads)</option>
+              <option value="sapi">Windows SAPI Instant (0 MB RAM)</option>
+              <option value="edge">Edge-TTS Online Neural (EN + HI)</option>
+            </select>
+            <div class="row">
+              <span style="font-size:11.5px;">Auto-Free RAM</span>
+              <select id="sel-tts-ttl" style="flex:1;">
+                <option value="0">Immediate (0s after reply)</option>
+                <option value="20">20s Idle (4 GB PC Best)</option>
+                <option value="45" selected>45s Idle (Balanced)</option>
+                <option value="120">2 min Idle (Warm Cache)</option>
+              </select>
+              <button id="btn-tts-unload" class="btn sm" title="Unload voice models to free RAM immediately">Free RAM</button>
+            </div>
+            <div id="tts-cap-note" class="sub-status">Kokoro EN + Piper HI ready on demand (0 MB idle).</div>
+          </div>
+
+          <div class="card">
+            <div class="sec-lbl">BILINGUAL VOICES (ENGLISH &amp; HINDI)</div>
+            <div class="row">
+              <span style="width:74px;font-size:11.5px;">Language</span>
+              <select id="sel-tts-lang" style="flex:1;">
+                <option value="auto">Auto Detect (EN + HI Seamless)</option>
+                <option value="en">English Only (Kokoro)</option>
+                <option value="hi">Hindi / हिन्दी Only (Piper HI)</option>
+              </select>
+            </div>
+            <div class="row">
+              <span style="width:74px;font-size:11.5px;">EN Voice</span>
+              <select id="sel-en-voice" style="flex:1;">
+                <option value="af_bella">Bella (US Warm Expressive)</option>
+                <option value="af_sarah">Sarah (US Crisp Clear)</option>
+                <option value="af_nicole">Nicole (US Gentle Soft)</option>
+                <option value="af_sky">Sky (US Bright Upbeat)</option>
+                <option value="af">Default Female (US)</option>
+                <option value="bf_emma">Emma (UK Polished)</option>
+                <option value="bf_isabella">Isabella (UK Warm)</option>
+                <option value="am_adam">Adam (US Deep)</option>
+                <option value="am_michael">Michael (US Narrative)</option>
+                <option value="bm_george">George (UK Crisp)</option>
+                <option value="bm_lewis">Lewis (UK Calm)</option>
+              </select>
+            </div>
+            <div class="row">
+              <span style="width:74px;font-size:11.5px;">EN Blend</span>
+              <select id="sel-en-blend" style="flex:1;">
+                <option value="">None</option>
+                <option value="af_sarah" selected>Sarah (Clear)</option>
+                <option value="af_nicole">Nicole (Soft)</option>
+                <option value="af_bella">Bella (Warm)</option>
+                <option value="af_sky">Sky (Bright)</option>
+                <option value="bf_emma">Emma (UK)</option>
+                <option value="am_michael">Michael (Deep)</option>
+              </select>
+            </div>
+            <div class="row"><span style="width:74px;font-size:11px;">Voice Mix</span><input id="sl-en-mix" type="range" min="0" max="65" value="15" /><span id="val-en-mix" class="mono" style="width:36px;text-align:right;">15%</span></div>
+            <div class="row">
+              <span style="width:74px;font-size:11.5px;">HI Voice</span>
+              <select id="sel-hi-voice" style="flex:1;">
+                <option value="piper-hi">Piper Hindi Offline (~140 MB)</option>
+                <option value="hi-IN-SwaraNeural">Edge: Swara Hindi (Online)</option>
+                <option value="hi-IN-MadhurNeural">Edge: Madhur Hindi Male (Online)</option>
+              </select>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="sec-lbl">VOICE EMOTION &amp; PROSODY</div>
+            <div id="voice-emo-chips" class="chips"></div>
+            <div class="row"><span style="width:78px;font-size:11px;">Expressive</span><input id="sl-tts-emo-str" type="range" min="0" max="150" value="85" /><span id="val-tts-emo-str" class="mono" style="width:38px;text-align:right;">0.85</span></div>
+            <div class="row"><span style="width:78px;font-size:11px;">Speed</span><input id="sl-rate" type="range" min="-3" max="4" value="1" /><span id="val-rate" class="mono" style="width:38px;text-align:right;">+1</span></div>
+            <div class="row"><span style="width:78px;font-size:11px;">Pitch Trim</span><input id="sl-tts-pitch" type="range" min="-40" max="40" value="0" /><span id="val-tts-pitch" class="mono" style="width:38px;text-align:right;">+0.0</span></div>
+            <div class="row"><span style="width:78px;font-size:11px;">Breath Pause</span><input id="sl-tts-pause" type="range" min="50" max="200" value="100" /><span id="val-tts-pause" class="mono" style="width:38px;text-align:right;">1.00x</span></div>
+          </div>
+
+          <div class="card">
+            <div class="sec-lbl">AUDITION &amp; INSTANT STOP</div>
+            <input id="inp-voice-test" type="text" value="Hello! नमस्ते, मैं बिल्कुल तैयार हूँ and excited to help you." />
+            <div class="chips" id="voice-sample-chips">
+              <button class="chip" data-vsample="Hello! Everything is working smoothly and I feel great today!" data-vemo="joy">EN Joy</button>
+              <button class="chip" data-vsample="नमस्ते! आज मैं बहुत खुश हूँ, बताइए क्या मदद करूँ?" data-vemo="joy">HI नमस्ते</button>
+              <button class="chip" data-vsample="Hello! नमस्ते दोस्त, today we will finish everything cleanly." data-vemo="fun">Hinglish Mix</button>
+              <button class="chip" data-vsample="ओह, सच में? थोड़ा नर्वस हूँ पर तैयार हूँ!" data-vemo="shy">HI Shy</button>
+            </div>
+            <div class="row">
+              <button id="btn-test-voice" class="btn primary" style="flex:1;">Speak Preview</button>
+              <button id="btn-voice-stop" class="btn danger sm" title="Cancel active synthesis and audio output immediately">Stop Now</button>
+            </div>
+          </div>
+        </div>
+
+        <!-- Tab 2: Bilingual Lip Sync & Viseme Monitor -->
+        <div id="audio-sync" class="scroll" style="display:none;">
+          <div class="card">
+            <div class="row">
+              <span class="sec-lbl">LIVE VISEMES (EN + DEVANAGARI)</span>
+              <span class="spacer"></span>
+              <button id="btn-voice-sweep" class="btn sm">Test A-I-U-E-O</button>
+            </div>
+            <div id="audio-lip-bars"></div>
+            <div id="audio-lip-word" class="sub-status">Word: —</div>
+          </div>
+          <div class="card">
+            <div class="sec-lbl">SYNC ARCHITECTURE</div>
+            <div class="sub-status">Sample-clocked CPAL playback with 20 ms spectral FFT, Devanagari/English pre-articulation lookahead (+30 ms), and duration-safe OLA emotion pitch shaping.</div>
+          </div>
+        </div>
+
+        <!-- Tab 3: Mic Priority, Speaker Output & .env -->
+        <div id="audio-devices" class="scroll" style="display:none;">
           <div class="sub-status">Auto-picks highest enabled connected mic. Saved headsets reclaim priority when reconnected.</div>
           <div id="mic-list" style="display:flex;flex-direction:column;gap:6px;"></div>
           <div class="row">
@@ -360,14 +484,6 @@
           <div class="card">
             <div class="sec-lbl">SPEAKER OUTPUT</div>
             <select id="speaker-select"></select>
-            <div class="sec-lbl" style="margin-top:4px;">TTS VOICE ENGINE</div>
-            <select id="tts-select">
-              <option value="sapi">Windows SAPI Offline (~0 MB, Word/Viseme Events)</option>
-              <option value="edge">Edge-TTS Neural (WordBoundary + SAPI Fallback)</option>
-            </select>
-            <div class="row" style="margin-top:4px;"><span style="font-size:11.5px;">Speed</span><span class="spacer"></span><span id="val-rate" class="mono">+1</span></div>
-            <input id="sl-rate" type="range" min="-3" max="4" value="1" />
-            <button id="btn-test-voice" class="btn">Test Voice &amp; Lip Sync</button>
           </div>
           <div class="row">
             <span id="env-status" class="sub-status" style="flex:1;"></span>
@@ -383,12 +499,21 @@
           <button class="ghost" data-close-drawer>Back to Chat</button>
         </div>
         <div class="scroll">
-          <div class="sub-status">Supports VRM 0.x / 1.0, GLB (Mixamo/RPM/MMD), Live2D (.model3.json), and 2D PNG / layered sprites. Drop any file onto the stage or load below.</div>
-          <div id="cap-card" class="card mono" style="font-size:11px;color:var(--text-sub);"></div>
-          <div class="row">
-            <button id="btn-pick-model" class="btn" style="flex:1;">Load Avatar File...</button>
-            <button id="btn-pick-vrma" class="btn" style="flex:1;">Load Talking .vrma...</button>
+          <div class="sub-status">Opening or dropping any model copies it into <span class="mono">assets/models/</span> and sets it as the permanent default until deleted. Supports VRM, GLB, Live2D (.model3.json), and 2D PNG.</div>
+          <div class="card">
+            <div class="row">
+              <span class="sec-lbl">QUICK SWITCH &amp; DEFAULT</span>
+              <span class="spacer"></span>
+              <span id="model-count-lbl" class="mono" style="color:var(--text-muted);"></span>
+            </div>
+            <select id="sel-quick-model"></select>
+            <div class="row">
+              <button id="btn-pick-model" class="btn primary" style="flex:1.2;">Open Model File...</button>
+              <button id="btn-pick-vrma" class="btn" style="flex:1;">Load Talking .vrma...</button>
+            </div>
           </div>
+          <div id="cap-card" class="card mono" style="font-size:11px;color:var(--text-sub);"></div>
+          <div id="model-status" class="sub-status">Click any saved model to switch, set Default, or Delete.</div>
           <div id="model-list" style="display:flex;flex-direction:column;gap:6px;"></div>
         </div>
       </div>

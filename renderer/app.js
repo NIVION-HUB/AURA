@@ -149,6 +149,20 @@ let liveFrame = {
 
 let savedCustomPoses = {};
 let situationMap = {};
+let defaultModelRel = "";
+let voiceStudioCfg = {
+  language: "auto",
+  en_voice: "af_bella",
+  en_blend_voice: "af_sarah",
+  en_blend_mix: 0.15,
+  hi_voice: "piper-hi",
+  edge_hi_voice: "hi-IN-SwaraNeural",
+  voice_emotion: "auto",
+  emotion_strength: 0.85,
+  pitch_semitones: 0.0,
+  pause_scale: 1.0,
+  unload_ttl_sec: 45,
+};
 let activeBoneGroup = "All";
 let rawMouseX = 0;
 let rawMouseY = 0;
@@ -347,6 +361,14 @@ function updateLiveFrame(f) {
     const lbl = document.getElementById("lval-" + k);
     if (bar) bar.style.width = `${Math.min(100, Math.round(val * 100))}%`;
     if (lbl) lbl.textContent = val.toFixed(2);
+    const vbar = document.getElementById("vbar-" + k);
+    const vlbl = document.getElementById("vlval-" + k);
+    if (vbar) vbar.style.width = `${Math.min(100, Math.round(val * 100))}%`;
+    if (vlbl) vlbl.textContent = val.toFixed(2);
+  }
+  const wordLbl = document.getElementById("audio-lip-word");
+  if (wordLbl) {
+    wordLbl.textContent = ls.word ? `Word: ${ls.word} (${ls.phoneme || "—"})` : "Word: —";
   }
 }
 
@@ -382,7 +404,10 @@ document.getElementById("btn-theme").addEventListener("click", () => {
 document.getElementById("btn-audio").addEventListener("click", async () => {
   const cur = document.getElementById("drawer-audio").classList.contains("active");
   openDrawer(cur ? "drawer-chat" : "drawer-audio");
-  if (!cur) await refreshAudioPanel(false);
+  if (!cur) {
+    await refreshAudioPanel(false);
+    await refreshTtsStatus();
+  }
 });
 document.getElementById("btn-models").addEventListener("click", async () => {
   const cur = document.getElementById("drawer-models").classList.contains("active");
@@ -510,6 +535,18 @@ for (const tb of document.querySelectorAll("[data-studio-tab]")) {
     document.getElementById("studio-expr").style.display = tgt === "expr" ? "flex" : "none";
     document.getElementById("studio-rig").style.display = tgt === "rig" ? "flex" : "none";
     syncBoneOverlayVisibility();
+  });
+}
+
+// Voice Studio Tab Switcher
+for (const tb of document.querySelectorAll("[data-audio-tab]")) {
+  tb.addEventListener("click", () => {
+    for (const o of document.querySelectorAll("[data-audio-tab]")) o.classList.remove("active");
+    tb.classList.add("active");
+    const tgt = tb.dataset.audioTab;
+    document.getElementById("audio-voice").style.display = tgt === "voice" ? "flex" : "none";
+    document.getElementById("audio-sync").style.display = tgt === "sync" ? "flex" : "none";
+    document.getElementById("audio-devices").style.display = tgt === "devices" ? "flex" : "none";
   });
 }
 
@@ -1426,6 +1463,8 @@ function pushStudioTuning() {
     situation_animations: situationMap,
     saved_custom_poses: savedCustomPoses,
     theme_config: persistedTheme,
+    default_model_rel: defaultModelRel,
+    voice_studio: voiceStudioCfg,
   };
   document.getElementById("val-expr-str").textContent = prefs.expression_strength.toFixed(2);
   document.getElementById("val-lip-str").textContent = prefs.lipsync_strength.toFixed(2);
@@ -1575,13 +1614,206 @@ async function refreshAudioPanel(forceRescan = false) {
     if (data.output_device && data.output_device.toLowerCase() === out.name.toLowerCase()) opt.selected = true;
     spk.appendChild(opt);
   }
-  document.getElementById("tts-select").value = data.tts_backend || "sapi";
+  document.getElementById("tts-select").value = data.tts_backend || "offline_neural";
   document.getElementById("sl-rate").value = data.tts_rate ?? 1;
   document.getElementById("val-rate").textContent = `${(data.tts_rate ?? 1) >= 0 ? "+" : ""}${data.tts_rate ?? 1}`;
+  syncVoiceStudioControls();
+}
+
+const VOICE_EMOTION_OPTS = [
+  ["auto", "Auto"],
+  ["joy", "Joy"],
+  ["fun", "Fun"],
+  ["shy", "Shy"],
+  ["surprised", "Surprised"],
+  ["sorrow", "Sorrow"],
+  ["angry", "Angry"],
+  ["think", "Think"],
+];
+
+function applyTtsStatusBadge(st) {
+  const badge = document.getElementById("tts-ram-badge");
+  const note = document.getElementById("tts-cap-note");
+  if (!st) return;
+  if (badge) {
+    const rss = Number(st.rssMb || 0);
+    const eng = st.activeEngine || "unloaded";
+    const lastB = st.lastBackend || "";
+    const loaded = st.workerRunning && eng !== "unloaded";
+    badge.classList.toggle("loaded", loaded);
+    if (loaded) {
+      badge.textContent = `${rss.toFixed(0)} MB · ${eng}`;
+    } else if (lastB === "sapi") {
+      badge.textContent = "0 MB · SAPI";
+    } else if (lastB === "edge") {
+      badge.textContent = "0 MB · Edge";
+    } else {
+      badge.textContent = `${rss.toFixed(0)} MB · Idle`;
+    }
+  }
+  if (note) {
+    const engSel = document.getElementById("tts-select")?.value || "offline_neural";
+    const parts = [];
+    parts.push(st.hasKokoro ? "EN: Kokoro OK" : "EN: SAPI");
+    parts.push(st.hasPiperHi ? "HI: Piper OK" : "HI: Edge/SAPI");
+    if (engSel === "sapi") {
+      note.textContent = "SAPI 0 MB mode active (Female/Male voice only). Pick Offline Neural for Kokoro + Piper HI.";
+    } else {
+      note.textContent = `${parts.join(" · ")} · Single-slot auto unload`;
+    }
+  }
+}
+
+async function refreshTtsStatus() {
+  if (!isTauriEnv()) return;
+  try {
+    const st = await bridge.invoke("get_tts_status", {});
+    applyTtsStatusBadge(st);
+  } catch { /* ignore */ }
+}
+
+function syncVoiceStudioControls() {
+  const setVal = (id, v) => { const el = document.getElementById(id); if (el && v != null) el.value = String(v); };
+  setVal("sel-tts-lang", voiceStudioCfg.language || "auto");
+  setVal("sel-en-voice", voiceStudioCfg.en_voice || "af_bella");
+  setVal("sel-en-blend", voiceStudioCfg.en_blend_voice ?? "af_sarah");
+  setVal("sel-tts-ttl", String(voiceStudioCfg.unload_ttl_sec ?? 45));
+  setVal("sel-hi-voice", (voiceStudioCfg.hi_voice && voiceStudioCfg.hi_voice !== "piper-hi") ? voiceStudioCfg.hi_voice : "piper-hi");
+
+  const mixPct = Math.round(Number(voiceStudioCfg.en_blend_mix ?? 0.15) * 100);
+  setVal("sl-en-mix", mixPct);
+  const vMix = document.getElementById("val-en-mix");
+  if (vMix) vMix.textContent = `${mixPct}%`;
+
+  const emoStr = Number(voiceStudioCfg.emotion_strength ?? 0.85);
+  setVal("sl-tts-emo-str", Math.round(emoStr * 100));
+  const vES = document.getElementById("val-tts-emo-str");
+  if (vES) vES.textContent = emoStr.toFixed(2);
+
+  const pitch = Number(voiceStudioCfg.pitch_semitones ?? 0);
+  setVal("sl-tts-pitch", Math.round(pitch * 10));
+  const vPt = document.getElementById("val-tts-pitch");
+  if (vPt) vPt.textContent = `${pitch >= 0 ? "+" : ""}${pitch.toFixed(1)}`;
+
+  const pause = Number(voiceStudioCfg.pause_scale ?? 1.0);
+  setVal("sl-tts-pause", Math.round(pause * 100));
+  const vPs = document.getElementById("val-tts-pause");
+  if (vPs) vPs.textContent = `${pause.toFixed(2)}x`;
+
+  for (const ch of document.querySelectorAll("#voice-emo-chips .chip")) {
+    ch.classList.toggle("active", ch.dataset.vemoChoice === (voiceStudioCfg.voice_emotion || "auto"));
+  }
+}
+
+function buildVoiceStudioUI() {
+  const emoHost = document.getElementById("voice-emo-chips");
+  if (emoHost) {
+    emoHost.innerHTML = "";
+    for (const [id, label] of VOICE_EMOTION_OPTS) {
+      const b = document.createElement("button");
+      b.className = "chip" + (voiceStudioCfg.voice_emotion === id ? " active" : "");
+      b.dataset.vemoChoice = id;
+      b.textContent = label;
+      b.addEventListener("click", () => {
+        voiceStudioCfg.voice_emotion = id;
+        syncVoiceStudioControls();
+        pushStudioTuning();
+      });
+      emoHost.appendChild(b);
+    }
+  }
+
+  const lipHost = document.getElementById("audio-lip-bars");
+  if (lipHost) {
+    lipHost.innerHTML = "";
+    for (const [k, label] of LIP_VISEMES) {
+      const r = document.createElement("div");
+      r.className = "row";
+      r.innerHTML = `<span class="mono" style="width:52px;">${label}</span><div class="meter"><div id="vbar-${k}"></div></div><span id="vlval-${k}" class="mono" style="width:30px;text-align:right;">0.00</span>`;
+      lipHost.appendChild(r);
+    }
+  }
+
+  const bindSel = (id, fn) => {
+    const el = document.getElementById(id);
+    if (el) el.addEventListener("change", (ev) => { fn(ev.target.value); pushStudioTuning(); });
+  };
+  const ensureNeuralBackendFor = (choice) => {
+    const ttsSel = document.getElementById("tts-select");
+    if (!ttsSel) return;
+    if (choice === "piper-hi" && ttsSel.value !== "offline_neural") {
+      ttsSel.value = "offline_neural";
+      bridge.invoke("set_tts_backend", { backend: "offline_neural" });
+    } else if (choice === "kokoro" && ttsSel.value === "sapi") {
+      ttsSel.value = "offline_neural";
+      bridge.invoke("set_tts_backend", { backend: "offline_neural" });
+    }
+    refreshTtsStatus();
+  };
+  bindSel("sel-tts-lang", (v) => { voiceStudioCfg.language = v; });
+  bindSel("sel-en-voice", (v) => { voiceStudioCfg.en_voice = v; ensureNeuralBackendFor("kokoro"); });
+  bindSel("sel-en-blend", (v) => { voiceStudioCfg.en_blend_voice = v; });
+  bindSel("sel-hi-voice", (v) => {
+    if (v === "piper-hi") {
+      voiceStudioCfg.hi_voice = "piper-hi";
+      ensureNeuralBackendFor("piper-hi");
+    } else {
+      voiceStudioCfg.hi_voice = v;
+      voiceStudioCfg.edge_hi_voice = v;
+    }
+  });
+  bindSel("sel-tts-ttl", (v) => { voiceStudioCfg.unload_ttl_sec = Number(v); });
+
+  const bindRange = (id, fn) => {
+    const el = document.getElementById(id);
+    if (!el) return;
+    el.addEventListener("input", (ev) => { fn(Number(ev.target.value)); syncVoiceStudioControls(); });
+    el.addEventListener("change", () => pushStudioTuning());
+  };
+  bindRange("sl-en-mix", (v) => { voiceStudioCfg.en_blend_mix = v / 100; });
+  bindRange("sl-tts-emo-str", (v) => { voiceStudioCfg.emotion_strength = v / 100; });
+  bindRange("sl-tts-pitch", (v) => { voiceStudioCfg.pitch_semitones = v / 10; });
+  bindRange("sl-tts-pause", (v) => { voiceStudioCfg.pause_scale = v / 100; });
+
+  for (const ch of document.querySelectorAll("#voice-sample-chips .chip")) {
+    ch.addEventListener("click", () => {
+      const inp = document.getElementById("inp-voice-test");
+      if (inp) inp.value = ch.dataset.vsample || "";
+      if (ch.dataset.vemo) {
+        voiceStudioCfg.voice_emotion = ch.dataset.vemo;
+        syncVoiceStudioControls();
+      }
+      document.getElementById("btn-test-voice")?.click();
+    });
+  }
+
+  document.getElementById("btn-tts-unload")?.addEventListener("click", async () => {
+    const st = await bridge.invoke("unload_tts_models", { killProcess: true });
+    applyTtsStatusBadge(st);
+  });
+  document.getElementById("btn-voice-stop")?.addEventListener("click", () => {
+    bridge.invoke("stop_all", {});
+  });
+  document.getElementById("btn-voice-sweep")?.addEventListener("click", () => {
+    const txt = "Ah, ee, oo, eh, oh! नमस्ते, आ इ उ ए ओ!";
+    const inp = document.getElementById("inp-voice-test");
+    if (inp) inp.value = txt;
+    bridge.invoke("speak_voice_studio_preview", {
+      text: txt,
+      voiceStudio: voiceStudioCfg,
+      backend: document.getElementById("tts-select")?.value || null,
+      rate: Number(document.getElementById("sl-rate")?.value ?? 1),
+    });
+  });
+
+  syncVoiceStudioControls();
 }
 
 document.getElementById("speaker-select").addEventListener("change", (ev) => bridge.invoke("set_speaker", { name: ev.target.value }));
-document.getElementById("tts-select").addEventListener("change", (ev) => bridge.invoke("set_tts_backend", { backend: ev.target.value }));
+document.getElementById("tts-select").addEventListener("change", (ev) => {
+  bridge.invoke("set_tts_backend", { backend: ev.target.value });
+  refreshTtsStatus();
+});
 document.getElementById("sl-rate").addEventListener("input", (ev) => {
   const r = Number(ev.target.value);
   document.getElementById("val-rate").textContent = `${r >= 0 ? "+" : ""}${r}`;
@@ -1593,9 +1825,18 @@ document.getElementById("btn-test-mic").addEventListener("click", async (ev) => 
   await bridge.invoke("toggle_mic_meter", { enable: active });
 });
 document.getElementById("btn-test-voice").addEventListener("click", () => {
-  const txt = "Hello! Every word, X Y Z bone, and expression stays reactive smoothly.";
-  appendBubble("ai", txt, "fun");
-  bridge.invoke("speak_preview", { text: txt });
+  const inp = document.getElementById("inp-voice-test");
+  const txt = (inp?.value || "").trim() || "Hello! नमस्ते, हर शब्द और emotion अब बिल्कुल natural है।";
+  const emo = voiceStudioCfg.voice_emotion && voiceStudioCfg.voice_emotion !== "auto" ? voiceStudioCfg.voice_emotion : "fun";
+  const badge = document.getElementById("tts-ram-badge");
+  if (badge) badge.textContent = "Loading voice...";
+  appendBubble("ai", txt, emo);
+  bridge.invoke("speak_voice_studio_preview", {
+    text: txt,
+    voiceStudio: voiceStudioCfg,
+    backend: document.getElementById("tts-select")?.value || null,
+    rate: Number(document.getElementById("sl-rate")?.value ?? 1),
+  });
 });
 document.getElementById("btn-reload-env").addEventListener("click", async () => {
   const info = await bridge.invoke("reload_env", {});
@@ -1619,20 +1860,113 @@ function updateApiBadge(info) {
 // Replaceable Models Drawer + Drag & Drop
 async function refreshModelsPanel() {
   const list = await bridge.invoke("list_assets", {});
+  const models = list?.models || [];
+  if (list?.defaultRelPath) defaultModelRel = list.defaultRelPath;
+
+  const countEl = document.getElementById("model-count-lbl");
+  if (countEl) countEl.textContent = `${models.length} saved`;
+
+  const quickSel = document.getElementById("sel-quick-model");
+  if (quickSel) {
+    quickSel.innerHTML = "";
+    for (const m of models) {
+      const opt = document.createElement("option");
+      opt.value = m.relPath || "";
+      opt.textContent = `${m.name} (${m.kind})${m.isDefault ? " ★ Default" : ""}`;
+      if (m.name === currentModelName || m.isDefault) opt.selected = m.name === currentModelName;
+      quickSel.appendChild(opt);
+    }
+    quickSel.dataset.urls = JSON.stringify(Object.fromEntries(models.map((m) => [m.relPath, m])));
+  }
+
   const host = document.getElementById("model-list");
+  if (!host) return;
   host.innerHTML = "";
-  for (const m of (list?.models || [])) {
-    const b = document.createElement("button");
-    b.className = "btn";
-    b.style.textAlign = "left";
-    b.textContent = `${m.name} (${m.kind})`;
-    b.addEventListener("click", () => loadAvatarUrl(m.url, m.name));
-    host.appendChild(b);
+  for (const m of models) {
+    const isLoaded = m.name === currentModelName;
+    const row = document.createElement("div");
+    row.className = "model-row" + (isLoaded ? " active" : "");
+
+    const info = document.createElement("div");
+    info.className = "model-info";
+    info.title = `Switch to ${m.name}`;
+    info.innerHTML = `
+      <div class="model-name">${m.name}</div>
+      <div class="model-meta">
+        <span class="tag">${m.kind}</span>
+        ${m.isDefault ? '<span class="tag">Default</span>' : ""}
+        ${isLoaded ? '<span>Active now</span>' : ""}
+      </div>
+    `;
+    info.addEventListener("click", async () => {
+      await loadAvatarUrl(m.url, m.name);
+      await refreshModelsPanel();
+    });
+    row.appendChild(info);
+
+    const defBtn = document.createElement("button");
+    defBtn.className = "btn sm" + (m.isDefault ? " active" : "");
+    defBtn.textContent = m.isDefault ? "Default" : "Set Default";
+    defBtn.disabled = Boolean(m.isDefault);
+    defBtn.title = m.isDefault ? "Current startup default" : `Make ${m.name} the permanent startup default`;
+    defBtn.addEventListener("click", async (ev) => {
+      ev.stopPropagation();
+      const res = await bridge.invoke("set_default_model", { relPath: m.relPath });
+      if (res?.defaultRelPath) {
+        defaultModelRel = res.defaultRelPath;
+        if (m.name !== currentModelName && res.url) await loadAvatarUrl(res.url, res.name || m.name);
+        document.getElementById("model-status").textContent = `Default set permanently: ${m.name}`;
+        await refreshModelsPanel();
+      }
+    });
+    row.appendChild(defBtn);
+
+    if (m.canDelete) {
+      const delBtn = document.createElement("button");
+      delBtn.className = "btn sm";
+      delBtn.textContent = "Delete";
+      delBtn.title = `Delete ${m.name} from assets/models/`;
+      delBtn.addEventListener("click", async (ev) => {
+        ev.stopPropagation();
+        const res = await bridge.invoke("delete_model_file", { relPath: m.relPath });
+        if (res?.deleted) {
+          defaultModelRel = res.defaultRelPath || "";
+          document.getElementById("model-status").textContent = `Deleted ${m.name}`;
+          if ((isLoaded || res.wasDefault) && res.fallbackUrl) {
+            await loadAvatarUrl(res.fallbackUrl, res.fallbackName || "akira.vrm");
+          }
+          await refreshModelsPanel();
+        }
+      });
+      row.appendChild(delBtn);
+    }
+
+    host.appendChild(row);
   }
 }
+
+document.getElementById("sel-quick-model")?.addEventListener("change", async (ev) => {
+  const relPath = ev.target.value;
+  if (!relPath) return;
+  let map = {};
+  try { map = JSON.parse(ev.target.dataset.urls || "{}"); } catch {}
+  const m = map[relPath];
+  if (isTauriEnv()) {
+    const res = await bridge.invoke("set_default_model", { relPath });
+    if (res?.defaultRelPath) defaultModelRel = res.defaultRelPath;
+  }
+  if (m?.url) await loadAvatarUrl(m.url, m.name);
+  await refreshModelsPanel();
+});
+
 document.getElementById("btn-pick-model").addEventListener("click", async () => {
   const picked = await bridge.invoke("pick_avatar_file", {});
-  if (picked?.url) await loadAvatarUrl(picked.url, picked.name);
+  if (picked?.url) {
+    if (picked.relPath) defaultModelRel = picked.relPath;
+    await loadAvatarUrl(picked.url, picked.name);
+    document.getElementById("model-status").textContent = `Copied & set as default: ${picked.name}`;
+    await refreshModelsPanel();
+  }
 });
 document.getElementById("btn-pick-vrma").addEventListener("click", async () => {
   const picked = await bridge.invoke("import_pose_dialog", {});
@@ -1664,6 +1998,21 @@ stagePane.addEventListener("drop", async (e) => {
       currentAdapter?.setTalkingPoseObj?.(res.pose, res.clip || null);
     }
     return;
+  }
+  if (isTauriEnv()) {
+    try {
+      const bytes = Array.from(new Uint8Array(await file.arrayBuffer()));
+      const saved = await bridge.invoke("save_avatar_bytes", { name: file.name, bytes });
+      if (saved?.url) {
+        if (saved.relPath) defaultModelRel = saved.relPath;
+        await loadAvatarUrl(saved.url, saved.name || file.name);
+        document.getElementById("model-status").textContent = `Copied & set as default: ${saved.name || file.name}`;
+        await refreshModelsPanel();
+        return;
+      }
+    } catch (_err) {
+      // Fallback below if command unavailable
+    }
   }
   const objUrl = URL.createObjectURL(file);
   await loadAvatarUrl(objUrl, file.name);
@@ -1743,13 +2092,22 @@ async function boot() {
   buildEmotionChoreography();
   buildExpressionUI();
   buildThemeStudioPanel();
+  buildVoiceStudioUI();
   applyAndSyncTheme(false);
   appendWelcome();
 
   await bridge.connect();
   bridge.onFrame(updateLiveFrame);
   bridge.onEvent("aura://chat-message", (m) => appendBubble(m.role || "ai", m.text || "", m.emotion || "", m.segments || null));
-  bridge.onEvent("aura://status", (st) => { listening = Boolean(st.listening); });
+  bridge.onEvent("aura://status", (st) => {
+    if ("listening" in (st || {})) listening = Boolean(st.listening);
+    const stopBtn = document.getElementById("btn-voice-stop");
+    if (stopBtn && "speaking" in (st || {})) {
+      stopBtn.classList.toggle("active", Boolean(st.speaking));
+    }
+    if ("speaking" in (st || {}) && !st.speaking) refreshTtsStatus();
+  });
+  bridge.onEvent("aura://tts-status", (st) => applyTtsStatusBadge(st));
   bridge.onEvent("aura://mic-level", (lvl) => {
     const fill = document.getElementById("mic-meter-fill");
     if (fill) fill.style.width = `${Math.min(100, Math.round((lvl?.level || 0) * 100))}%`;
@@ -1772,6 +2130,11 @@ async function boot() {
         renderCtx.situationMap = situationMap;
         savedCustomPoses = sp.saved_custom_poses || {};
         renderCtx.customPoses = savedCustomPoses;
+        defaultModelRel = sp.default_model_rel || "";
+        if (sp.voice_studio && typeof sp.voice_studio === "object") {
+          voiceStudioCfg = { ...voiceStudioCfg, ...sp.voice_studio };
+        }
+        syncVoiceStudioControls();
         if (sp.theme_config && typeof sp.theme_config === "object") {
           themeCfg = mergeThemeConfig(sp.theme_config);
           applyAndSyncTheme(false);
@@ -1795,6 +2158,7 @@ async function boot() {
       if (init.rig_calibration) rigCalibration = init.rig_calibration;
       await refreshAudioPanel(false);
       await loadAvatarUrl(init.model_url, init.model_name || "akira.vrm");
+      await refreshModelsPanel();
     }
   } else {
     const qp = new URLSearchParams(window.location.search);

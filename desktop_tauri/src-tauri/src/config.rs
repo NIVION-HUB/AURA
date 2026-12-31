@@ -3,6 +3,87 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct VoiceStudioPrefs {
+    #[serde(default = "default_voice_lang")]
+    pub language: String,
+    #[serde(default = "default_en_voice")]
+    pub en_voice: String,
+    #[serde(default = "default_en_blend_voice")]
+    pub en_blend_voice: String,
+    #[serde(default = "default_en_blend_mix")]
+    pub en_blend_mix: f32,
+    #[serde(default = "default_hi_voice")]
+    pub hi_voice: String,
+    #[serde(default = "default_edge_hi_voice")]
+    pub edge_hi_voice: String,
+    #[serde(default = "default_voice_emotion")]
+    pub voice_emotion: String,
+    #[serde(default = "default_voice_emo_strength")]
+    pub emotion_strength: f32,
+    #[serde(default)]
+    pub pitch_semitones: f32,
+    #[serde(default = "default_pause_scale")]
+    pub pause_scale: f32,
+    #[serde(default = "default_unload_ttl_sec")]
+    pub unload_ttl_sec: u32,
+}
+
+fn default_voice_lang() -> String { "auto".to_string() }
+fn default_en_voice() -> String { "af_bella".to_string() }
+fn default_en_blend_voice() -> String { "af_sarah".to_string() }
+fn default_en_blend_mix() -> f32 { 0.15 }
+fn default_hi_voice() -> String { "piper-hi".to_string() }
+fn default_edge_hi_voice() -> String { "hi-IN-SwaraNeural".to_string() }
+fn default_voice_emotion() -> String { "auto".to_string() }
+fn default_voice_emo_strength() -> f32 { 0.85 }
+fn default_pause_scale() -> f32 { 1.0 }
+fn default_unload_ttl_sec() -> u32 { 45 }
+
+impl Default for VoiceStudioPrefs {
+    fn default() -> Self {
+        Self {
+            language: default_voice_lang(),
+            en_voice: default_en_voice(),
+            en_blend_voice: default_en_blend_voice(),
+            en_blend_mix: default_en_blend_mix(),
+            hi_voice: default_hi_voice(),
+            edge_hi_voice: default_edge_hi_voice(),
+            voice_emotion: default_voice_emotion(),
+            emotion_strength: default_voice_emo_strength(),
+            pitch_semitones: 0.0,
+            pause_scale: default_pause_scale(),
+            unload_ttl_sec: default_unload_ttl_sec(),
+        }
+    }
+}
+
+impl VoiceStudioPrefs {
+    pub fn clamp_in_place(&mut self) {
+        self.language = match self.language.to_lowercase().as_str() {
+            "en" | "hi" => self.language.to_lowercase(),
+            _ => "auto".to_string(),
+        };
+        if self.en_voice.trim().is_empty() {
+            self.en_voice = default_en_voice();
+        }
+        if self.hi_voice.trim().is_empty() {
+            self.hi_voice = default_hi_voice();
+        }
+        if self.edge_hi_voice.trim().is_empty() {
+            self.edge_hi_voice = default_edge_hi_voice();
+        }
+        if self.voice_emotion.trim().is_empty() {
+            self.voice_emotion = default_voice_emotion();
+        }
+        self.en_blend_mix = self.en_blend_mix.clamp(0.0, 1.0);
+        self.emotion_strength = self.emotion_strength.clamp(0.0, 1.5);
+        self.pitch_semitones = self.pitch_semitones.clamp(-4.0, 4.0);
+        self.pause_scale = self.pause_scale.clamp(0.5, 2.0);
+        self.unload_ttl_sec = self.unload_ttl_sec.clamp(0, 600);
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StudioPrefs {
     pub expression_strength: f32,
@@ -23,6 +104,10 @@ pub struct StudioPrefs {
     pub saved_custom_poses: HashMap<String, HashMap<String, [f32; 3]>>,
     #[serde(default)]
     pub theme_config: serde_json::Value,
+    #[serde(default)]
+    pub default_model_rel: String,
+    #[serde(default)]
+    pub voice_studio: VoiceStudioPrefs,
 }
 
 fn default_motion_strength() -> f32 { 0.88 }
@@ -44,6 +129,8 @@ impl Default for StudioPrefs {
             situation_animations: HashMap::new(),
             saved_custom_poses: HashMap::new(),
             theme_config: serde_json::Value::Null,
+            default_model_rel: String::new(),
+            voice_studio: VoiceStudioPrefs::default(),
         }
     }
 }
@@ -183,8 +270,12 @@ impl AuraConfig {
     }
 
     pub fn default_tts_backend(&self) -> String {
-        let b = self.get_str("TTS_BACKEND", "sapi").to_lowercase();
-        if b == "edge" { "edge".to_string() } else { "sapi".to_string() }
+        let b = self.get_str("TTS_BACKEND", "offline_neural").to_lowercase();
+        match b.as_str() {
+            "edge" => "edge".to_string(),
+            "sapi" => "sapi".to_string(),
+            _ => "offline_neural".to_string(),
+        }
     }
 
     pub fn default_tts_rate(&self) -> i32 {
@@ -204,6 +295,27 @@ impl AuraConfig {
             return cand;
         }
         self.root_dir.join("assets").join("models").join("akira.vrm")
+    }
+
+    pub fn resolve_model_path(&self, default_model_rel: &str) -> PathBuf {
+        let rel = default_model_rel.trim();
+        if !rel.is_empty() && !rel.contains("..") {
+            let p = PathBuf::from(rel);
+            let candidates = if p.is_absolute() {
+                vec![p]
+            } else {
+                vec![
+                    self.root_dir.join(&p),
+                    self.root_dir.join("assets").join("models").join(&p),
+                ]
+            };
+            for cand in candidates {
+                if cand.is_file() {
+                    return cand;
+                }
+            }
+        }
+        self.model_path()
     }
 
     pub fn talking_vrma_path(&self) -> PathBuf {
@@ -245,6 +357,8 @@ impl AuraConfig {
             situation_animations: HashMap::new(),
             saved_custom_poses: HashMap::new(),
             theme_config: serde_json::Value::Null,
+            default_model_rel: String::new(),
+            voice_studio: VoiceStudioPrefs::default(),
         };
         for p in [self.studio_prefs_file(), self.root_dir.join("studio_prefs.json")] {
             if let Ok(raw) = fs::read_to_string(p) {
@@ -260,6 +374,9 @@ impl AuraConfig {
                     prefs.situation_animations = parsed.situation_animations;
                     prefs.saved_custom_poses = parsed.saved_custom_poses;
                     prefs.theme_config = parsed.theme_config;
+                    prefs.default_model_rel = parsed.default_model_rel;
+                    prefs.voice_studio = parsed.voice_studio;
+                    prefs.voice_studio.clamp_in_place();
                     break;
                 }
             }
@@ -335,6 +452,54 @@ mod tests {
         assert_eq!(loaded.theme_config["presetId"], "rose_noir");
         assert_eq!(loaded.theme_config["blendMode"], "soft-light");
         assert_eq!(loaded.theme_config["perfMode"], "eco");
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_default_model_persistence_fallback() {
+        let tmp = std::env::temp_dir().join(format!("aura_model_test_{}", std::process::id()));
+        let models = tmp.join("assets").join("models");
+        let _ = fs::create_dir_all(&models);
+        let fallback = models.join("akira.vrm");
+        let custom = models.join("custom.vrm");
+        let _ = fs::write(&fallback, b"akira");
+        let _ = fs::write(&custom, b"custom");
+
+        let cfg = AuraConfig {
+            root_dir: tmp.clone(),
+            env_file: tmp.join(".env"),
+            env_vars: HashMap::new(),
+        };
+        assert_eq!(cfg.resolve_model_path("assets/models/custom.vrm"), custom);
+        let _ = fs::remove_file(&custom);
+        assert_eq!(cfg.resolve_model_path("assets/models/custom.vrm"), fallback);
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_voice_studio_prefs_round_trip() {
+        let tmp = std::env::temp_dir().join(format!("aura_voice_test_{}", std::process::id()));
+        let _ = fs::create_dir_all(tmp.join("profiles"));
+        let cfg = AuraConfig {
+            root_dir: tmp.clone(),
+            env_file: tmp.join(".env"),
+            env_vars: HashMap::new(),
+        };
+        let mut prefs = StudioPrefs::default();
+        prefs.voice_studio.language = "hi".to_string();
+        prefs.voice_studio.en_voice = "bf_emma".to_string();
+        prefs.voice_studio.en_blend_mix = 0.42;
+        prefs.voice_studio.voice_emotion = "joy".to_string();
+        prefs.voice_studio.pitch_semitones = 1.5;
+        prefs.voice_studio.unload_ttl_sec = 30;
+        cfg.save_studio_prefs(&prefs);
+        let loaded = cfg.load_studio_prefs();
+        assert_eq!(loaded.voice_studio.language, "hi");
+        assert_eq!(loaded.voice_studio.en_voice, "bf_emma");
+        assert!((loaded.voice_studio.en_blend_mix - 0.42).abs() < 1e-4);
+        assert_eq!(loaded.voice_studio.voice_emotion, "joy");
+        assert!((loaded.voice_studio.pitch_semitones - 1.5).abs() < 1e-4);
+        assert_eq!(loaded.voice_studio.unload_ttl_sec, 30);
         let _ = fs::remove_dir_all(&tmp);
     }
 }

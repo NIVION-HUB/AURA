@@ -16,7 +16,7 @@ use audio_priority::{
 use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine;
 use bone_schema::{export_vrm_pose_json, export_vrma_file, import_vrm_pose_json, load_vrma_clip, parse_vrma_clip_from_bytes};
-use config::{ApiInfo, AuraConfig, RigCalibration, StudioPrefs};
+use config::{ApiInfo, AuraConfig, RigCalibration, StudioPrefs, VoiceStudioPrefs};
 use cpal::traits::{DeviceTrait, StreamTrait};
 use emotion_director::{classify_text_cue, normalize_action, normalize_emotion, EmotionOverride};
 use gemini_client::GeminiClient;
@@ -28,12 +28,12 @@ use std::collections::HashMap;
 use std::fs;
 use std::io::Cursor;
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use tauri::{AppHandle, Emitter, State};
 use tiny_http::{Header, Response, Server};
-use tts_engine::{start_cpal_playback, synthesize_speech, LipSyncEvaluator, PlaybackHandle, SpectralFrame};
+use tts_engine::{start_cpal_playback, LipSyncEvaluator, PlaybackHandle, SpectralFrame};
 use uuid::Uuid;
 
 #[derive(Default)]
@@ -253,6 +253,7 @@ struct AuraRuntime {
     motion: Mutex<MotionEngine>,
     asset_server: AssetServerHandle,
     active_speech: Mutex<Option<ActiveSpeech>>,
+    speech_generation: Arc<AtomicU64>,
     app_state: Mutex<String>,
     mic_stop_flag: Arc<AtomicBool>,
     mic_active: Arc<AtomicBool>,
@@ -271,12 +272,15 @@ impl AuraRuntime {
         }
     }
 
-    fn stop_active_speech(&self) {
+    fn stop_active_speech(&self) -> u64 {
+        let next_gen = self.speech_generation.fetch_add(1, Ordering::Relaxed) + 1;
         if let Ok(mut sp) = self.active_speech.lock() {
             if let Some(active) = sp.take() {
                 active.stop_flag.store(true, Ordering::Relaxed);
             }
         }
+        tts_engine::stop_offline_tts_if_busy();
+        next_gen
     }
 }
 
@@ -301,34 +305,73 @@ fn unix_ms() -> u64 {
 }
 
 async fn speak_text_internal(app: &AppHandle, state: &Arc<AuraRuntime>, text: String, segments: Vec<CueSegment>) {
-    state.stop_active_speech();
+    let my_gen = state.stop_active_speech();
     state.set_app_state("speaking");
+    let _ = app.emit("aura://status", json!({ "speaking": true, "listening": false }));
 
-    let (backend, voice, rate, out_dev) = {
+    let (root_dir, backend, voice, rate, out_dev, voice_prefs) = {
         let cfg = state.config.lock().unwrap();
         let mgr = state.audio_mgr.lock().unwrap();
+        let prefs = state.prefs.lock().unwrap();
         let b = if mgr.prefs.tts_backend.is_empty() {
             cfg.default_tts_backend()
         } else {
             mgr.prefs.tts_backend.clone()
         };
         let r = mgr.prefs.tts_rate.unwrap_or_else(|| cfg.default_tts_rate());
-        (b, cfg.edge_tts_voice(), r, mgr.prefs.output_device.clone())
+        (
+            cfg.root_dir.clone(),
+            b,
+            cfg.edge_tts_voice(),
+            r,
+            mgr.prefs.output_device.clone(),
+            prefs.voice_studio.clone(),
+        )
     };
 
-    let synth = match synthesize_speech(&text, &segments, &backend, &voice, rate).await {
+    let synth = match tts_engine::synthesize_speech_with_prefs(
+        &root_dir,
+        &text,
+        &segments,
+        &backend,
+        &voice,
+        rate,
+        &voice_prefs,
+        my_gen,
+        &state.speech_generation,
+    )
+    .await
+    {
         Ok(s) => s,
         Err(e) => {
-            eprintln!("[AURA speak error] {e}");
-            state.set_app_state("idle");
+            if state.speech_generation.load(Ordering::Relaxed) == my_gen {
+                if e != "Speech stopped." {
+                    eprintln!("[AURA speak error] {e}");
+                }
+                state.set_app_state("idle");
+                let _ = app.emit("aura://status", json!({ "speaking": false }));
+            }
             return;
         }
     };
+
+    if state.speech_generation.load(Ordering::Relaxed) != my_gen {
+        return;
+    }
+
+    let _ = app.emit(
+        "aura://tts-status",
+        tts_engine::probe_offline_capabilities(&root_dir, &synth.backend_used),
+    );
 
     let stop_flag = Arc::new(AtomicBool::new(false));
     let evaluator = LipSyncEvaluator::from_synth(&synth);
     match start_cpal_playback(&synth.pcm16, synth.sample_rate, &out_dev, stop_flag.clone()) {
         Ok(handle) => {
+            if state.speech_generation.load(Ordering::Relaxed) != my_gen {
+                stop_flag.store(true, Ordering::Relaxed);
+                return;
+            }
             if let Ok(mut sp) = state.active_speech.lock() {
                 *sp = Some(ActiveSpeech {
                     evaluator,
@@ -338,10 +381,15 @@ async fn speak_text_internal(app: &AppHandle, state: &Arc<AuraRuntime>, text: St
                     stop_flag,
                 });
             }
+            let _ = app.emit(
+                "aura://status",
+                json!({ "speaking": true, "tts_backend": synth.backend_used }),
+            );
         }
         Err(e) => {
             eprintln!("[AURA playback error] {e}");
             state.set_app_state("idle");
+            let _ = app.emit("aura://status", json!({ "speaking": false }));
             let _ = app.emit(
                 "aura://chat-message",
                 json!({ "role": "ai", "text": format!("Audio output unavailable: {e}"), "emotion": "neutral" }),
@@ -434,6 +482,7 @@ async fn run_chat_prompt(app: AppHandle, state: Arc<AuraRuntime>, text: String, 
         }
     }
 
+    let start_gen = state.speech_generation.load(Ordering::Relaxed);
     state.set_app_state("thinking");
     let (api_key, model) = {
         let cfg = state.config.lock().unwrap();
@@ -456,7 +505,9 @@ async fn run_chat_prompt(app: AppHandle, state: Arc<AuraRuntime>, text: String, 
                     "segments": dir.segments,
                 }),
             );
-            speak_text_internal(&app, &state, dir.reply, dir.segments).await;
+            if state.speech_generation.load(Ordering::Relaxed) == start_gen {
+                speak_text_internal(&app, &state, dir.reply, dir.segments).await;
+            }
         }
         Err(err) => {
             state.set_app_state("idle");
@@ -475,7 +526,8 @@ async fn run_chat_prompt(app: AppHandle, state: Arc<AuraRuntime>, text: String, 
 #[tauri::command]
 fn get_init_state(state: State<'_, Arc<AuraRuntime>>) -> InitState {
     let cfg = state.config.lock().unwrap();
-    let model_path = cfg.model_path();
+    let mut prefs = state.prefs.lock().unwrap().clone();
+    let model_path = cfg.resolve_model_path(&prefs.default_model_rel);
     let model_name = model_path
         .file_name()
         .and_then(|s| s.to_str())
@@ -483,7 +535,6 @@ fn get_init_state(state: State<'_, Arc<AuraRuntime>>) -> InitState {
         .to_string();
     let vrma_path = cfg.talking_vrma_path();
     let parsed = load_vrma_clip(&vrma_path).unwrap_or_else(|_| json!({ "pose": {}, "clip": {} }));
-    let mut prefs = state.prefs.lock().unwrap().clone();
     if let Some(obj) = prefs.theme_config.as_object_mut() {
         if let Some(img_path) = obj.get("customImagePath").and_then(|v| v.as_str()) {
             let p = PathBuf::from(img_path);
@@ -588,6 +639,81 @@ fn speak_preview(text: String, app: AppHandle, state: State<'_, Arc<AuraRuntime>
 }
 
 #[tauri::command]
+fn speak_voice_studio_preview(
+    text: String,
+    voice_studio: Option<VoiceStudioPrefs>,
+    backend: Option<String>,
+    rate: Option<i32>,
+    app: AppHandle,
+    state: State<'_, Arc<AuraRuntime>>,
+) {
+    if let Some(mut vs) = voice_studio {
+        vs.clamp_in_place();
+        if let Ok(mut p) = state.prefs.lock() {
+            p.voice_studio = vs.clone();
+            let snapshot = p.clone();
+            drop(p);
+            state.config.lock().unwrap().save_studio_prefs(&snapshot);
+        }
+        tts_engine::set_tts_idle_ttl(vs.unload_ttl_sec);
+    }
+    if let Some(b) = backend {
+        let mut mgr = state.audio_mgr.lock().unwrap();
+        mgr.prefs.tts_backend = normalize_tts_backend(&b);
+        if let Some(r) = rate {
+            mgr.prefs.tts_rate = Some(r.clamp(-4, 6));
+        }
+        mgr.save();
+    } else if let Some(r) = rate {
+        let mut mgr = state.audio_mgr.lock().unwrap();
+        mgr.prefs.tts_rate = Some(r.clamp(-4, 6));
+        mgr.save();
+    }
+    let st_c = state.inner().clone();
+    tauri::async_runtime::spawn(async move {
+        speak_text_internal(&app, &st_c, text, Vec::new()).await;
+    });
+}
+
+#[tauri::command]
+fn get_tts_status(state: State<'_, Arc<AuraRuntime>>) -> tts_engine::TtsStatusInfo {
+    let root = state.config.lock().unwrap().root_dir.clone();
+    let backend = {
+        let cfg = state.config.lock().unwrap();
+        let mgr = state.audio_mgr.lock().unwrap();
+        if mgr.prefs.tts_backend.is_empty() {
+            cfg.default_tts_backend()
+        } else {
+            mgr.prefs.tts_backend.clone()
+        }
+    };
+    tts_engine::get_tts_status(&root, &backend)
+}
+
+#[tauri::command]
+fn unload_tts_models(kill_process: Option<bool>, state: State<'_, Arc<AuraRuntime>>) -> tts_engine::TtsStatusInfo {
+    let root = state.config.lock().unwrap().root_dir.clone();
+    let backend = {
+        let cfg = state.config.lock().unwrap();
+        let mgr = state.audio_mgr.lock().unwrap();
+        if mgr.prefs.tts_backend.is_empty() {
+            cfg.default_tts_backend()
+        } else {
+            mgr.prefs.tts_backend.clone()
+        }
+    };
+    tts_engine::unload_tts_models(&root, kill_process.unwrap_or(true), &backend)
+}
+
+fn normalize_tts_backend(backend: &str) -> String {
+    match backend.to_lowercase().as_str() {
+        "edge" => "edge".to_string(),
+        "sapi" => "sapi".to_string(),
+        _ => "offline_neural".to_string(),
+    }
+}
+
+#[tauri::command]
 fn stop_all(app: AppHandle, state: State<'_, Arc<AuraRuntime>>) {
     state.stop_active_speech();
     state.mic_stop_flag.store(true, Ordering::Relaxed);
@@ -595,7 +721,7 @@ fn stop_all(app: AppHandle, state: State<'_, Arc<AuraRuntime>>) {
     state.meter_stop_flag.store(true, Ordering::Relaxed);
     state.meter_active.store(false, Ordering::Relaxed);
     state.set_app_state("idle");
-    let _ = app.emit("aura://status", json!({ "listening": false }));
+    let _ = app.emit("aura://status", json!({ "listening": false, "speaking": false }));
     if let Ok(mut lvl) = state.mic_level.lock() {
         *lvl = 0.0;
     }
@@ -702,11 +828,7 @@ fn set_speaker(name: String, state: State<'_, Arc<AuraRuntime>>) {
 #[tauri::command]
 fn set_tts_backend(backend: String, state: State<'_, Arc<AuraRuntime>>) {
     let mut mgr = state.audio_mgr.lock().unwrap();
-    mgr.prefs.tts_backend = if backend.eq_ignore_ascii_case("edge") {
-        "edge".to_string()
-    } else {
-        "sapi".to_string()
-    };
+    mgr.prefs.tts_backend = normalize_tts_backend(&backend);
     mgr.save();
 }
 
@@ -797,7 +919,9 @@ fn reload_env(state: State<'_, Arc<AuraRuntime>>) -> ApiInfo {
 }
 
 #[tauri::command]
-fn save_studio_prefs(prefs: StudioPrefs, state: State<'_, Arc<AuraRuntime>>) {
+fn save_studio_prefs(mut prefs: StudioPrefs, state: State<'_, Arc<AuraRuntime>>) {
+    prefs.voice_studio.clamp_in_place();
+    tts_engine::set_tts_idle_ttl(prefs.voice_studio.unload_ttl_sec);
     {
         let mut p = state.prefs.lock().unwrap();
         *p = prefs.clone();
@@ -941,15 +1065,127 @@ async fn save_png_dialog(
     Ok(json!({ "saved": name }))
 }
 
-#[tauri::command]
-fn list_assets(state: State<'_, Arc<AuraRuntime>>) -> Value {
-    let models_dir = state.config.lock().unwrap().root_dir.join("assets").join("models");
-    let mut models = Vec::new();
-    collect_model_files(&models_dir, &state.asset_server, &mut models, 0);
-    json!({ "models": models })
+fn rel_under_root(root: &Path, path: &Path) -> String {
+    let canon_root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+    let canon_path = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    canon_path
+        .strip_prefix(&canon_root)
+        .map(|p| p.to_string_lossy().replace('\\', "/"))
+        .unwrap_or_else(|_| path.to_string_lossy().replace('\\', "/"))
 }
 
-fn collect_model_files(dir: &Path, server: &AssetServerHandle, out: &mut Vec<Value>, depth: usize) {
+fn sanitize_model_filename(raw: &str, fallback: &str) -> String {
+    let clean: String = raw
+        .chars()
+        .map(|c| {
+            if matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') || c.is_control() {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect::<String>()
+        .trim()
+        .to_string();
+    if clean.is_empty() || clean == "." || clean == ".." {
+        fallback.to_string()
+    } else {
+        clean
+    }
+}
+
+fn split_model_stem_ext(name: &str) -> (String, String) {
+    let low = name.to_ascii_lowercase();
+    for compound in [".model3.json", ".aura2d.json"] {
+        if low.ends_with(compound) {
+            let cut = name.len() - compound.len();
+            return (name[..cut].to_string(), name[cut..].to_string());
+        }
+    }
+    if let Some(idx) = name.rfind('.') {
+        (name[..idx].to_string(), name[idx..].to_string())
+    } else {
+        (name.to_string(), String::new())
+    }
+}
+
+fn unique_model_dest(models_dir: &Path, clean_name: &str) -> PathBuf {
+    let first = models_dir.join(clean_name);
+    if !first.exists() {
+        return first;
+    }
+    let (stem, ext) = split_model_stem_ext(clean_name);
+    for idx in 2..1000 {
+        let cand = models_dir.join(format!("{stem}_{idx}{ext}"));
+        if !cand.exists() {
+            return cand;
+        }
+    }
+    first
+}
+
+fn copy_dir_recursive(src: &Path, dst: &Path) -> std::io::Result<()> {
+    fs::create_dir_all(dst)?;
+    for entry in fs::read_dir(src)? {
+        let entry = entry?;
+        let p = entry.path();
+        let target = dst.join(entry.file_name());
+        if p.is_dir() {
+            copy_dir_recursive(&p, &target)?;
+        } else {
+            fs::copy(&p, &target)?;
+        }
+    }
+    Ok(())
+}
+
+fn persist_default_model(state: &Arc<AuraRuntime>, target: &Path) -> String {
+    let root = state.config.lock().unwrap().root_dir.clone();
+    let rel = rel_under_root(&root, target);
+    let mut p = state.prefs.lock().unwrap();
+    p.default_model_rel = rel.clone();
+    let snapshot = p.clone();
+    drop(p);
+    let cfg = state.config.lock().unwrap();
+    cfg.save_studio_prefs(&snapshot);
+    rel
+}
+
+#[tauri::command]
+fn list_assets(state: State<'_, Arc<AuraRuntime>>) -> Value {
+    let (root, active_path, default_rel) = {
+        let cfg = state.config.lock().unwrap();
+        let prefs = state.prefs.lock().unwrap();
+        let cur = cfg.resolve_model_path(&prefs.default_model_rel);
+        (cfg.root_dir.clone(), cur, prefs.default_model_rel.clone())
+    };
+    let models_dir = root.join("assets").join("models");
+    let _ = fs::create_dir_all(&models_dir);
+    let active_rel = rel_under_root(&root, &active_path);
+    let effective_default = if default_rel.trim().is_empty() {
+        active_rel
+    } else {
+        default_rel.replace('\\', "/")
+    };
+
+    let mut models = Vec::new();
+    collect_model_files(&root, &models_dir, &effective_default, &state.asset_server, &mut models, 0);
+    models.sort_by(|a, b| {
+        let an = a["name"].as_str().unwrap_or("").to_ascii_lowercase();
+        let bn = b["name"].as_str().unwrap_or("").to_ascii_lowercase();
+        an.cmp(&bn)
+    });
+    json!({ "models": models, "defaultRelPath": effective_default })
+}
+
+fn collect_model_files(
+    root: &Path,
+    dir: &Path,
+    default_rel: &str,
+    server: &AssetServerHandle,
+    out: &mut Vec<Value>,
+    depth: usize,
+) {
     if depth > 2 {
         return;
     }
@@ -959,7 +1195,7 @@ fn collect_model_files(dir: &Path, server: &AssetServerHandle, out: &mut Vec<Val
     for ent in entries.flatten() {
         let p = ent.path();
         if p.is_dir() {
-            collect_model_files(&p, server, out, depth + 1);
+            collect_model_files(root, &p, default_rel, server, out, depth + 1);
             continue;
         }
         let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("").to_string();
@@ -970,42 +1206,183 @@ fn collect_model_files(dir: &Path, server: &AssetServerHandle, out: &mut Vec<Val
             "GLB"
         } else if low.ends_with(".model3.json") {
             "Live2D"
-        } else if low.ends_with(".aura2d.json") || low.ends_with(".png") || low.ends_with(".webp") || low.ends_with(".jpg") {
+        } else if low.ends_with(".aura2d.json") || (depth == 0 && (low.ends_with(".png") || low.ends_with(".webp") || low.ends_with(".jpg") || low.ends_with(".jpeg"))) {
             "2D"
         } else {
             continue;
         };
+        let rel = rel_under_root(root, &p);
+        let is_default = rel.eq_ignore_ascii_case(default_rel);
+        let can_delete = !rel.eq_ignore_ascii_case("assets/models/akira.vrm");
         out.push(json!({
             "name": name,
             "kind": kind,
             "url": server.url_for_file(&p),
+            "relPath": rel,
+            "isDefault": is_default,
+            "canDelete": can_delete,
         }));
     }
 }
 
 #[tauri::command]
 async fn pick_avatar_file(state: State<'_, Arc<AuraRuntime>>) -> Result<Value, String> {
-    let root = state.config.lock().unwrap().root_dir.join("assets").join("models");
+    let root = state.config.lock().unwrap().root_dir.clone();
+    let models_dir = root.join("assets").join("models");
+    let _ = fs::create_dir_all(&models_dir);
+    let start_dir = models_dir.clone();
     let picked = tokio::task::spawn_blocking(move || {
         rfd::FileDialog::new()
             .set_title("Select Avatar Model (.vrm, .glb, Live2D .model3.json, PNG)")
-            .set_directory(root)
+            .set_directory(start_dir)
             .add_filter("Avatars", &["vrm", "glb", "gltf", "json", "png", "jpg", "jpeg", "webp"])
             .pick_file()
     })
     .await
     .map_err(|e| e.to_string())?;
 
-    let Some(path) = picked else {
+    let Some(src_path) = picked else {
         return Ok(Value::Null);
     };
-    let name = path
+
+    let src_canon = src_path.canonicalize().unwrap_or_else(|_| src_path.clone());
+    let models_canon = models_dir.canonicalize().unwrap_or_else(|_| models_dir.clone());
+    let raw_name = src_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("avatar.vrm");
+    let clean_name = sanitize_model_filename(raw_name, "avatar.vrm");
+
+    let target = if src_canon.starts_with(&models_canon) {
+        src_canon
+    } else if clean_name.to_ascii_lowercase().ends_with(".model3.json") {
+        let src_dir = src_path.parent().unwrap_or(src_path.as_path());
+        let folder_name = sanitize_model_filename(
+            src_dir.file_name().and_then(|s| s.to_str()).unwrap_or("live2d_model"),
+            "live2d_model",
+        );
+        let dst_dir = unique_model_dest(&models_dir, &folder_name);
+        copy_dir_recursive(src_dir, &dst_dir).map_err(|e| format!("Failed copying Live2D folder: {e}"))?;
+        dst_dir.join(&clean_name)
+    } else {
+        let dst = unique_model_dest(&models_dir, &clean_name);
+        fs::copy(&src_path, &dst).map_err(|e| format!("Failed copying model to assets/models: {e}"))?;
+        dst
+    };
+
+    let name = target
         .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or("avatar")
         .to_string();
-    let url = state.asset_server.url_for_file(&path);
-    Ok(json!({ "url": url, "name": name }))
+    let rel_path = persist_default_model(&state, &target);
+    let url = state.asset_server.url_for_file(&target);
+    Ok(json!({ "url": url, "name": name, "relPath": rel_path, "isDefault": true }))
+}
+
+#[tauri::command]
+fn save_avatar_bytes(name: String, bytes: Vec<u8>, state: State<'_, Arc<AuraRuntime>>) -> Result<Value, String> {
+    if bytes.len() > 160 * 1024 * 1024 {
+        return Err("Avatar file exceeds 160 MB limit".to_string());
+    }
+    let root = state.config.lock().unwrap().root_dir.clone();
+    let models_dir = root.join("assets").join("models");
+    fs::create_dir_all(&models_dir).map_err(|e| e.to_string())?;
+    let clean_name = sanitize_model_filename(&name, "avatar.vrm");
+    let dst = unique_model_dest(&models_dir, &clean_name);
+    fs::write(&dst, &bytes).map_err(|e| format!("Failed saving model copy: {e}"))?;
+    let final_name = dst
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("avatar.vrm")
+        .to_string();
+    let rel_path = persist_default_model(&state, &dst);
+    let url = state.asset_server.url_for_file(&dst);
+    Ok(json!({ "url": url, "name": final_name, "relPath": rel_path, "isDefault": true }))
+}
+
+#[tauri::command]
+fn set_default_model(rel_path: String, state: State<'_, Arc<AuraRuntime>>) -> Result<Value, String> {
+    let root = state.config.lock().unwrap().root_dir.clone();
+    let models_dir = root.join("assets").join("models");
+    let models_canon = models_dir.canonicalize().unwrap_or(models_dir);
+    let rel = rel_path.trim().replace('\\', "/");
+    if rel.is_empty() || rel.contains("..") {
+        return Err("Invalid model path".to_string());
+    }
+    let target = root.join(&rel);
+    let canon = target.canonicalize().map_err(|_| "Model file not found".to_string())?;
+    if !canon.starts_with(&models_canon) || !canon.is_file() {
+        return Err("Model path is outside assets/models".to_string());
+    }
+    let saved_rel = persist_default_model(&state, &canon);
+    let name = canon
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("avatar")
+        .to_string();
+    let url = state.asset_server.url_for_file(&canon);
+    Ok(json!({ "defaultRelPath": saved_rel, "url": url, "name": name }))
+}
+
+#[tauri::command]
+fn delete_model_file(rel_path: String, state: State<'_, Arc<AuraRuntime>>) -> Result<Value, String> {
+    let root = state.config.lock().unwrap().root_dir.clone();
+    let models_dir = root.join("assets").join("models");
+    let models_canon = models_dir.canonicalize().unwrap_or_else(|_| models_dir.clone());
+    let rel = rel_path.trim().replace('\\', "/");
+    if rel.is_empty() || rel.contains("..") {
+        return Err("Invalid model path".to_string());
+    }
+    if rel.eq_ignore_ascii_case("assets/models/akira.vrm") {
+        return Err("akira.vrm is the built-in fallback model and cannot be deleted".to_string());
+    }
+    let target = root.join(&rel);
+    let canon = target.canonicalize().map_err(|_| "Model file not found".to_string())?;
+    if !canon.starts_with(&models_canon) || !canon.is_file() {
+        return Err("Refusing to delete file outside assets/models".to_string());
+    }
+    let parent = canon.parent().map(Path::to_path_buf);
+    fs::remove_file(&canon).map_err(|e| format!("Delete failed: {e}"))?;
+    if let Some(par) = parent {
+        if par != models_canon {
+            if fs::read_dir(&par).map(|mut it| it.next().is_none()).unwrap_or(false) {
+                let _ = fs::remove_dir(&par);
+            }
+        }
+    }
+
+    let was_default = {
+        let mut prefs = state.prefs.lock().unwrap();
+        let cur = prefs.default_model_rel.replace('\\', "/");
+        if cur.eq_ignore_ascii_case(&rel) || !root.join(&cur).is_file() {
+            prefs.default_model_rel.clear();
+            let snapshot = prefs.clone();
+            drop(prefs);
+            state.config.lock().unwrap().save_studio_prefs(&snapshot);
+            true
+        } else {
+            false
+        }
+    };
+
+    let (fallback_url, fallback_name, next_default_rel) = {
+        let cfg = state.config.lock().unwrap();
+        let prefs = state.prefs.lock().unwrap();
+        let fb = cfg.resolve_model_path(&prefs.default_model_rel);
+        let name = fb.file_name().and_then(|s| s.to_str()).unwrap_or("akira.vrm").to_string();
+        let url = state.asset_server.url_for_file(&fb);
+        let nrel = rel_under_root(&root, &fb);
+        (url, name, nrel)
+    };
+
+    Ok(json!({
+        "deleted": true,
+        "wasDefault": was_default,
+        "fallbackUrl": fallback_url,
+        "fallbackName": fallback_name,
+        "defaultRelPath": next_default_rel,
+    }))
 }
 
 #[tauri::command]
@@ -1101,6 +1478,7 @@ pub fn run() {
         motion: Mutex::new(motion),
         asset_server,
         active_speech: Mutex::new(None),
+        speech_generation: Arc::new(AtomicU64::new(0)),
         app_state: Mutex::new("idle".to_string()),
         mic_stop_flag: Arc::new(AtomicBool::new(false)),
         mic_active: Arc::new(AtomicBool::new(false)),
@@ -1148,6 +1526,7 @@ pub fn run() {
                                 if done {
                                     *sp_guard = None;
                                     rt_loop.set_app_state("idle");
+                                    let _ = app_handle.emit("aura://status", json!({ "speaking": false }));
                                 } else {
                                     speaking = true;
                                     let (l, s) = active.evaluator.sample_at(elapsed, true);
@@ -1283,7 +1662,7 @@ pub fn run() {
                             rt_i.mic_stop_flag.store(true, Ordering::Relaxed);
                             rt_i.mic_active.store(false, Ordering::Relaxed);
                             rt_i.set_app_state("idle");
-                            let _ = app_i.emit("aura://status", json!({ "listening": false }));
+                            let _ = app_i.emit("aura://status", json!({ "listening": false, "speaking": false }));
                         }
                         AkiraInboundCmd::SetAvatar { path } => {
                             let p = PathBuf::from(&path);
@@ -1317,6 +1696,9 @@ pub fn run() {
             clear_chat,
             speak_reply,
             speak_preview,
+            speak_voice_studio_preview,
+            get_tts_status,
+            unload_tts_models,
             toggle_mic,
             stop_all,
             get_audio_state,
@@ -1335,6 +1717,9 @@ pub fn run() {
             save_png_dialog,
             list_assets,
             pick_avatar_file,
+            save_avatar_bytes,
+            set_default_model,
+            delete_model_file,
             pick_backdrop_file,
             save_backdrop_bytes,
             parse_vrma_bytes,

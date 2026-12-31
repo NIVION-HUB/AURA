@@ -27,6 +27,8 @@ pub struct MicPriorityPrefs {
     pub tts_backend: String,
     #[serde(default)]
     pub tts_rate: Option<i32>,
+    #[serde(default)]
+    pub offline_neural_migrated: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -183,7 +185,18 @@ impl MicPriorityManager {
                 }
             }
         }
-        Self { prefs_file, prefs }
+        let mut mgr = Self { prefs_file, prefs };
+        if !mgr.prefs.offline_neural_migrated {
+            mgr.prefs.offline_neural_migrated = true;
+            if mgr.prefs.tts_backend.is_empty()
+                || mgr.prefs.tts_backend.eq_ignore_ascii_case("edge")
+                || mgr.prefs.tts_backend.eq_ignore_ascii_case("sapi")
+            {
+                mgr.prefs.tts_backend = "offline_neural".to_string();
+            }
+            mgr.save();
+        }
+        mgr
     }
 
     pub fn save(&self) {
